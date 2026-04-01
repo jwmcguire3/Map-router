@@ -1,0 +1,608 @@
+// ── ScannerCapture.tsx ───────────────────────────────────────────────
+// Live camera viewfinder with tap-to-scan OCR for shipping labels.
+// Uses getUserMedia for the live feed, captures a frame on tap,
+// preprocesses via canvas, runs Tesseract.js, extracts the address,
+// and fires onAddressExtracted() back to the parent.
+// ─────────────────────────────────────────────────────────────────────
+
+"use client";
+
+import Image from "next/image";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  captureAndPreprocess,
+  recognizeFromCanvas,
+  terminateWorker,
+  type OcrResult,
+  type SourceCropRect,
+} from "./ocrEngine";
+
+type ScanEntry = {
+  id: number;
+  thumbnail: string; // data URL
+  address: string | null;
+  raw: string;
+  confidence: number;
+  status: "scanning" | "done" | "no-address";
+};
+
+type Props = {
+  /** Called each time a valid address is extracted from a scan. */
+  onAddressExtracted: (address: string) => void;
+  /** Existing design system styles — we reference a few shared tokens. */
+};
+
+let _entryId = 0;
+
+function getReticleSourceCrop(
+  video: HTMLVideoElement,
+  reticle: HTMLDivElement | null
+): SourceCropRect | undefined {
+  const sourceWidth = video.videoWidth;
+  const sourceHeight = video.videoHeight;
+
+  if (!sourceWidth || !sourceHeight) return undefined;
+
+  const videoRect = video.getBoundingClientRect();
+  if (!videoRect.width || !videoRect.height) return undefined;
+
+  const measuredReticle = reticle?.getBoundingClientRect();
+  const fallbackReticle = getFallbackReticleRect(videoRect);
+  const cropRect = measuredReticle
+    ? {
+        left: measuredReticle.left - videoRect.left,
+        top: measuredReticle.top - videoRect.top,
+        width: measuredReticle.width,
+        height: measuredReticle.height,
+      }
+    : fallbackReticle;
+
+  const coverScale = Math.max(
+    videoRect.width / sourceWidth,
+    videoRect.height / sourceHeight
+  );
+  const renderedWidth = sourceWidth * coverScale;
+  const renderedHeight = sourceHeight * coverScale;
+  const offsetX = (videoRect.width - renderedWidth) / 2;
+  const offsetY = (videoRect.height - renderedHeight) / 2;
+
+  return {
+    x: (cropRect.left - offsetX) / coverScale,
+    y: (cropRect.top - offsetY) / coverScale,
+    width: cropRect.width / coverScale,
+    height: cropRect.height / coverScale,
+  };
+}
+
+function getFallbackReticleRect(videoRect: DOMRect) {
+  const width = Math.min(videoRect.width * 0.8, 420);
+  const height = Math.min(videoRect.height * 0.55, 200);
+
+  return {
+    left: (videoRect.width - width) / 2,
+    top: (videoRect.height - height) / 2,
+    width,
+    height,
+  };
+}
+
+export function ScannerCapture({ onAddressExtracted }: Props) {
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const reticleRef = useRef<HTMLDivElement | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const [cameraReady, setCameraReady] = useState(false);
+  const [cameraError, setCameraError] = useState<string | null>(null);
+  const [scanning, setScanning] = useState(false);
+  const [entries, setEntries] = useState<ScanEntry[]>([]);
+  const [workerLoading, setWorkerLoading] = useState(true);
+  const mountedRef = useRef(true);
+
+  // ── Start camera on mount ───────────────────────────────────────
+  useEffect(() => {
+    mountedRef.current = true;
+    let cancelled = false;
+
+    (async () => {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { ideal: "environment" },
+            width: { ideal: 1920 },
+            height: { ideal: 1080 },
+          },
+          audio: false,
+        });
+
+        if (cancelled) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+
+        streamRef.current = stream;
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+          await videoRef.current.play();
+          if (!cancelled) setCameraReady(true);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setCameraError(
+            err instanceof DOMException && err.name === "NotAllowedError"
+              ? "Camera access denied. Please allow camera permissions and reload."
+              : "Could not access camera. Make sure you're on HTTPS and your device has a camera."
+          );
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      mountedRef.current = false;
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((t) => t.stop());
+        streamRef.current = null;
+      }
+    };
+  }, []);
+
+  // ── Pre-warm Tesseract worker ───────────────────────────────────
+  useEffect(() => {
+    let cancelled = false;
+    import("./ocrEngine").then(({ getWorker }) =>
+      getWorker().then(() => {
+        if (!cancelled) setWorkerLoading(false);
+      })
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // ── Cleanup worker on unmount ──────────────────────────────────
+  useEffect(() => () => { terminateWorker(); }, []);
+
+  // ── Capture + OCR ──────────────────────────────────────────────
+  const handleScan = useCallback(async () => {
+    if (!videoRef.current || !cameraReady || scanning) return;
+
+    setScanning(true);
+
+    // Freeze a frame
+    const cropRect = getReticleSourceCrop(videoRef.current, reticleRef.current);
+    const canvas = captureAndPreprocess(videoRef.current, cropRect);
+    const thumbCanvas = document.createElement("canvas");
+    const THUMB_W = 160;
+    const thumbScale = THUMB_W / canvas.width;
+    thumbCanvas.width = THUMB_W;
+    thumbCanvas.height = Math.round(canvas.height * thumbScale);
+    thumbCanvas.getContext("2d")!.drawImage(thumbCanvas.width === 0 ? canvas : canvas, 0, 0, thumbCanvas.width, thumbCanvas.height);
+    const thumbnail = thumbCanvas.toDataURL("image/jpeg", 0.6);
+
+    const id = ++_entryId;
+    const placeholder: ScanEntry = {
+      id,
+      thumbnail,
+      address: null,
+      raw: "",
+      confidence: 0,
+      status: "scanning",
+    };
+
+    setEntries((prev) => [placeholder, ...prev]);
+
+    try {
+      const result: OcrResult = await recognizeFromCanvas(canvas);
+
+      if (!mountedRef.current) return;
+
+      const final: ScanEntry = {
+        id,
+        thumbnail,
+        address: result.address,
+        raw: result.raw,
+        confidence: result.confidence,
+        status: result.address ? "done" : "no-address",
+      };
+
+      setEntries((prev) => prev.map((e) => (e.id === id ? final : e)));
+
+      if (result.address) {
+        onAddressExtracted(result.address);
+      }
+    } catch {
+      if (mountedRef.current) {
+        setEntries((prev) =>
+          prev.map((e) =>
+            e.id === id ? { ...e, status: "no-address", raw: "OCR error" } : e
+          )
+        );
+      }
+    } finally {
+      if (mountedRef.current) setScanning(false);
+    }
+  }, [cameraReady, scanning, onAddressExtracted]);
+
+  // ── Count stats ────────────────────────────────────────────────
+  const successCount = entries.filter((e) => e.status === "done").length;
+  const failCount = entries.filter((e) => e.status === "no-address").length;
+
+  // ── Render ─────────────────────────────────────────────────────
+  if (cameraError) {
+    return (
+      <div style={s.errorBox}>
+        <span style={{ fontSize: 24, marginBottom: 8 }}>📷</span>
+        <div>{cameraError}</div>
+      </div>
+    );
+  }
+
+  return (
+    <div style={s.root}>
+      {/* ── Viewfinder ──────────────────────────────────────────── */}
+      <div style={s.viewfinder}>
+        <video
+          ref={videoRef}
+          playsInline
+          muted
+          style={s.video}
+        />
+
+        {/* Targeting reticle overlay */}
+        {cameraReady && (
+          <div style={s.reticleWrap}>
+            <div ref={reticleRef} style={s.reticle}>
+              <div style={{ ...s.corner, top: 0, left: 0, borderTop: "3px solid var(--gold)", borderLeft: "3px solid var(--gold)" }} />
+              <div style={{ ...s.corner, top: 0, right: 0, borderTop: "3px solid var(--gold)", borderRight: "3px solid var(--gold)" }} />
+              <div style={{ ...s.corner, bottom: 0, left: 0, borderBottom: "3px solid var(--gold)", borderLeft: "3px solid var(--gold)" }} />
+              <div style={{ ...s.corner, bottom: 0, right: 0, borderBottom: "3px solid var(--gold)", borderRight: "3px solid var(--gold)" }} />
+            </div>
+            <div style={s.reticleHint}>
+              Align shipping label inside the frame
+            </div>
+          </div>
+        )}
+
+        {/* Loading overlay */}
+        {(!cameraReady || workerLoading) && (
+          <div style={s.loadingOverlay}>
+            <div style={s.spinner} />
+            <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 10 }}>
+              {!cameraReady ? "Starting camera..." : "Loading OCR engine..."}
+            </div>
+          </div>
+        )}
+
+        {/* Scanning flash */}
+        {scanning && (
+          <div style={s.scanFlash}>
+            <div style={s.scanLine} />
+          </div>
+        )}
+      </div>
+
+      {/* ── Controls ─────────────────────────────────────────────── */}
+      <div style={s.controls}>
+        <button
+          type="button"
+          onClick={handleScan}
+          disabled={!cameraReady || scanning || workerLoading}
+          style={{
+            ...s.scanButton,
+            ...((!cameraReady || scanning || workerLoading) ? s.scanButtonDisabled : {}),
+          }}
+        >
+          <span style={{ fontSize: 20 }}>
+            {scanning ? "⟁" : "⊙"}
+          </span>
+          <span>
+            {workerLoading
+              ? "Loading OCR..."
+              : scanning
+                ? "Reading label..."
+                : "Scan Label"}
+          </span>
+        </button>
+
+        {entries.length > 0 && (
+          <div style={s.stats}>
+            <span style={{ color: "#10b981", fontWeight: 700 }}>{successCount}</span>
+            <span style={{ color: "var(--muted)" }}> captured</span>
+            {failCount > 0 && (
+              <>
+                <span style={{ color: "var(--muted)" }}> · </span>
+                <span style={{ color: "#f87171" }}>{failCount}</span>
+                <span style={{ color: "var(--muted)" }}> missed</span>
+              </>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* ── Scan history (thumbnails) ────────────────────────────── */}
+      {entries.length > 0 && (
+        <div style={s.history}>
+          <div style={s.historyLabel}>Scan History</div>
+          <div style={s.historyScroll}>
+            {entries.map((entry) => (
+              <div key={entry.id} style={s.historyItem}>
+                <div style={s.thumbWrap}>
+                  <Image
+                    src={entry.thumbnail}
+                    alt=""
+                    width={52}
+                    height={40}
+                    unoptimized
+                    style={s.thumb}
+                  />
+                  <div
+                    style={{
+                      ...s.thumbBadge,
+                      background:
+                        entry.status === "scanning"
+                          ? "var(--gold)"
+                          : entry.status === "done"
+                            ? "#10b981"
+                            : "#ef4444",
+                    }}
+                  >
+                    {entry.status === "scanning"
+                      ? "···"
+                      : entry.status === "done"
+                        ? "✓"
+                        : "✗"}
+                  </div>
+                </div>
+                <div style={s.historyText}>
+                  {entry.status === "scanning" ? (
+                    <span style={{ color: "var(--gold)", fontSize: 11 }}>
+                      Reading...
+                    </span>
+                  ) : entry.address ? (
+                    <span style={{ color: "var(--paper)", fontSize: 11, lineHeight: "1.3" }}>
+                      {entry.address}
+                    </span>
+                  ) : (
+                    <span style={{ color: "#f87171", fontSize: 11 }}>
+                      No address found
+                      {entry.confidence > 0 && (
+                        <span style={{ color: "var(--muted)", fontSize: 10 }}>
+                          {" "}({entry.confidence}% conf)
+                        </span>
+                      )}
+                    </span>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ── Styles ───────────────────────────────────────────────────────────
+// Matches the existing navy/gold/ivory design system from the parent
+// component. All values reference the same CSS custom properties.
+
+const s = {
+  root: {
+    display: "flex" as const,
+    flexDirection: "column" as const,
+    gap: 14,
+  },
+
+  errorBox: {
+    display: "flex" as const,
+    flexDirection: "column" as const,
+    alignItems: "center" as const,
+    justifyContent: "center" as const,
+    padding: "32px 20px",
+    borderRadius: 18,
+    background: "rgba(28, 18, 7, 0.82)",
+    border: "1px solid rgba(220, 38, 38, 0.3)",
+    color: "#fecaca",
+    fontSize: 13,
+    textAlign: "center" as const,
+    lineHeight: 1.5,
+  },
+
+  viewfinder: {
+    position: "relative" as const,
+    width: "100%",
+    aspectRatio: "4 / 3",
+    maxHeight: 380,
+    borderRadius: 18,
+    overflow: "hidden" as const,
+    background: "rgba(6, 10, 20, 0.98)",
+    border: "1px solid rgba(212, 168, 83, 0.16)",
+  },
+
+  video: {
+    width: "100%",
+    height: "100%",
+    objectFit: "cover" as const,
+    display: "block" as const,
+  },
+
+  reticleWrap: {
+    position: "absolute" as const,
+    inset: 0,
+    display: "flex" as const,
+    flexDirection: "column" as const,
+    alignItems: "center" as const,
+    justifyContent: "center" as const,
+    pointerEvents: "none" as const,
+  },
+
+  reticle: {
+    position: "relative" as const,
+    width: "80%",
+    height: "55%",
+    maxWidth: 420,
+    maxHeight: 200,
+  },
+
+  corner: {
+    position: "absolute" as const,
+    width: 24,
+    height: 24,
+    borderRadius: 2,
+  },
+
+  reticleHint: {
+    marginTop: 12,
+    fontSize: 11,
+    fontWeight: 600,
+    letterSpacing: ".05em",
+    color: "rgba(212, 168, 83, 0.7)",
+    textTransform: "uppercase" as const,
+    textShadow: "0 1px 6px rgba(0,0,0,0.8)",
+  },
+
+  loadingOverlay: {
+    position: "absolute" as const,
+    inset: 0,
+    display: "flex" as const,
+    flexDirection: "column" as const,
+    alignItems: "center" as const,
+    justifyContent: "center" as const,
+    background: "rgba(6, 10, 20, 0.88)",
+  },
+
+  spinner: {
+    width: 28,
+    height: 28,
+    border: "3px solid rgba(212, 168, 83, 0.2)",
+    borderTopColor: "var(--gold)",
+    borderRadius: "50%",
+    animation: "scanner-spin 0.8s linear infinite",
+  },
+
+  scanFlash: {
+    position: "absolute" as const,
+    inset: 0,
+    background: "rgba(212, 168, 83, 0.06)",
+    pointerEvents: "none" as const,
+    display: "flex" as const,
+    alignItems: "center" as const,
+    justifyContent: "center" as const,
+  },
+
+  scanLine: {
+    width: "80%",
+    height: 3,
+    background: "linear-gradient(90deg, transparent 0%, var(--gold) 50%, transparent 100%)",
+    borderRadius: 2,
+    animation: "scanner-sweep 1.2s ease-in-out infinite",
+  },
+
+  controls: {
+    display: "flex" as const,
+    alignItems: "center" as const,
+    gap: 14,
+    flexWrap: "wrap" as const,
+  },
+
+  scanButton: {
+    display: "inline-flex" as const,
+    alignItems: "center" as const,
+    gap: 10,
+    padding: "14px 28px",
+    borderRadius: 16,
+    border: "1px solid rgba(212, 168, 83, 0.5)",
+    background: "linear-gradient(135deg, rgba(212, 168, 83, 0.18) 0%, rgba(212, 168, 83, 0.08) 100%)",
+    color: "var(--gold)",
+    fontSize: 14,
+    fontWeight: 700,
+    cursor: "pointer",
+    transition: "all 0.2s",
+    letterSpacing: ".02em",
+  },
+
+  scanButtonDisabled: {
+    opacity: 0.45,
+    cursor: "not-allowed" as const,
+    pointerEvents: "none" as const,
+  },
+
+  stats: {
+    fontSize: 12,
+    marginLeft: "auto" as const,
+  },
+
+  history: {
+    display: "flex" as const,
+    flexDirection: "column" as const,
+    gap: 8,
+  },
+
+  historyLabel: {
+    fontSize: 10,
+    fontWeight: 700,
+    letterSpacing: ".12em",
+    textTransform: "uppercase" as const,
+    color: "var(--muted)",
+  },
+
+  historyScroll: {
+    display: "flex" as const,
+    flexDirection: "column" as const,
+    gap: 6,
+    maxHeight: 240,
+    overflowY: "auto" as const,
+    paddingRight: 4,
+  },
+
+  historyItem: {
+    display: "flex" as const,
+    gap: 10,
+    alignItems: "flex-start" as const,
+    padding: "8px 10px",
+    borderRadius: 12,
+    background: "rgba(10, 15, 30, 0.6)",
+    border: "1px solid rgba(212, 168, 83, 0.08)",
+  },
+
+  thumbWrap: {
+    position: "relative" as const,
+    flexShrink: 0,
+    width: 52,
+    height: 40,
+    borderRadius: 8,
+    overflow: "hidden" as const,
+  },
+
+  thumb: {
+    width: "100%",
+    height: "100%",
+    objectFit: "cover" as const,
+    display: "block" as const,
+  },
+
+  thumbBadge: {
+    position: "absolute" as const,
+    bottom: 2,
+    right: 2,
+    width: 16,
+    height: 16,
+    borderRadius: 999,
+    display: "flex" as const,
+    alignItems: "center" as const,
+    justifyContent: "center" as const,
+    fontSize: 8,
+    fontWeight: 800,
+    color: "#fff",
+    lineHeight: 1,
+  },
+
+  historyText: {
+    flex: 1,
+    minWidth: 0,
+    paddingTop: 2,
+    overflow: "hidden" as const,
+    display: "-webkit-box" as const,
+    WebkitLineClamp: 2,
+    WebkitBoxOrient: "vertical" as const,
+  },
+} as const;

@@ -1,0 +1,3219 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+
+import { ScannerCapture } from "./ScannerCapture";
+
+type Step = "upload" | "mapping" | "review" | "optimizing" | "result";
+
+type CsvData = {
+  headers: string[];
+  rows: string[][];
+};
+
+type ColumnMap = {
+  streetIdx?: number;
+  cityIdx?: number;
+  stateIdx?: number;
+  zipIdx?: number;
+  fullIdx?: number;
+};
+
+type Stop = {
+  address: string;
+  lat: number | null;
+  lng: number | null;
+  isDepot: boolean;
+  status: "ok" | "failed";
+};
+
+const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+type SendState = "idle" | "sending" | "sent" | "error";
+
+function haversine(lat1: number, lon1: number, lat2: number, lon2: number) {
+  const R = 6371;
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLon = ((lon2 - lon1) * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos((lat1 * Math.PI) / 180) *
+      Math.cos((lat2 * Math.PI) / 180) *
+      Math.sin(dLon / 2) ** 2;
+
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function optimizeRoute(stops: Stop[], depotIndex: number) {
+  if (stops.length <= 2) {
+    return stops.map((_, index) => index);
+  }
+
+  const n = stops.length;
+  const distances = Array.from({ length: n }, (_, i) =>
+    Array.from({ length: n }, (_, j) => haversine(stops[i].lat!, stops[i].lng!, stops[j].lat!, stops[j].lng!))
+  );
+
+  const visited = new Set([depotIndex]);
+  const route = [depotIndex];
+  let current = depotIndex;
+
+  while (visited.size < n) {
+    let nearest = -1;
+    let nearestDistance = Number.POSITIVE_INFINITY;
+
+    for (let i = 0; i < n; i += 1) {
+      if (!visited.has(i) && distances[current][i] < nearestDistance) {
+        nearest = i;
+        nearestDistance = distances[current][i];
+      }
+    }
+
+    if (nearest === -1) {
+      break;
+    }
+
+    visited.add(nearest);
+    route.push(nearest);
+    current = nearest;
+  }
+
+  const routeLength = (candidateRoute: number[]) => {
+    let distance = 0;
+
+    for (let i = 0; i < candidateRoute.length - 1; i += 1) {
+      distance += distances[candidateRoute[i]][candidateRoute[i + 1]];
+    }
+
+    distance += distances[candidateRoute[candidateRoute.length - 1]][candidateRoute[0]];
+    return distance;
+  };
+
+  let improved = true;
+
+  while (improved) {
+    improved = false;
+
+    for (let i = 1; i < route.length - 1; i += 1) {
+      for (let j = i + 1; j < route.length; j += 1) {
+        const newRoute = [
+          ...route.slice(0, i),
+          ...route.slice(i, j + 1).reverse(),
+          ...route.slice(j + 1)
+        ];
+
+        if (routeLength(newRoute) < routeLength(route)) {
+          route.splice(0, route.length, ...newRoute);
+          improved = true;
+        }
+      }
+    }
+  }
+
+  // ── Or-opt: relocate single stops and consecutive pairs ──────────
+  let orImproved = true;
+
+  while (orImproved) {
+    orImproved = false;
+
+    // Try relocating segments of length 1 and 2
+    for (let segLen = 1; segLen <= 2; segLen += 1) {
+      for (let i = 1; i < route.length - segLen + 1; i += 1) {
+        // Skip if segment includes depot
+        if (i === 0) continue;
+
+        const currentLen = routeLength(route);
+
+        for (let j = 0; j < route.length; j += 1) {
+          if (j >= i - 1 && j <= i + segLen) continue;
+
+          const segment = route.slice(i, i + segLen);
+          const without = [...route.slice(0, i), ...route.slice(i + segLen)];
+          const insertAt = j < i ? j + 1 : j + 1 - segLen;
+          const candidate = [
+            ...without.slice(0, insertAt),
+            ...segment,
+            ...without.slice(insertAt)
+          ];
+
+          if (routeLength(candidate) < currentLen) {
+            route.splice(0, route.length, ...candidate);
+            orImproved = true;
+            break;
+          }
+        }
+
+        if (orImproved) break;
+      }
+
+      if (orImproved) break;
+    }
+  }
+
+  return route;
+}
+
+function parseCSV(text: string): CsvData {
+  const lines = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  if (lines.length < 2) {
+    return { headers: [], rows: [] };
+  }
+
+  const delimiter = lines[0].includes("\t") ? "\t" : ",";
+
+  const parseLine = (line: string) => {
+    const result: string[] = [];
+    let current = "";
+    let inQuotes = false;
+
+    for (let i = 0; i < line.length; i += 1) {
+      if (line[i] === '"') {
+        if (inQuotes && line[i + 1] === '"') {
+          current += '"';
+          i += 1;
+        } else {
+          inQuotes = !inQuotes;
+        }
+      } else if (line[i] === delimiter && !inQuotes) {
+        result.push(current.trim());
+        current = "";
+      } else {
+        current += line[i];
+      }
+    }
+
+    result.push(current.trim());
+    return result;
+  };
+
+  return {
+    headers: parseLine(lines[0]),
+    rows: lines.slice(1).map(parseLine)
+  };
+}
+
+function detectColumns(headers: string[]): ColumnMap {
+  const normalized = headers.map((header) =>
+    header.toLowerCase().replace(/[^a-z0-9]/g, "")
+  );
+
+  const find = (keywords: string[]) =>
+    normalized.findIndex((header) => keywords.some((keyword) => header.includes(keyword)));
+
+  return {
+    streetIdx: find(["street", "address", "addr", "line1", "address1", "delivery"]),
+    cityIdx: find(["city", "town", "municipality"]),
+    stateIdx: find(["state", "province", "st"]),
+    zipIdx: find(["zip", "postal", "postcode", "zipcode"]),
+    fullIdx: find(["fulladdress", "completeaddress", "location"])
+  };
+}
+
+// ── Clean address: strip embedded location names, suites, etc. ──────
+function cleanAddress(raw: string): string {
+  const parts = raw.split(",").map((p) => p.trim()).filter(Boolean);
+  if (parts.length <= 3) return raw;
+
+  const noisePatterns = [
+    /^suite\b/i, /^ste\b/i, /^apt\b/i, /^unit\b/i, /^#/,
+    /^bldg\b/i, /^building\b/i, /^floor\b/i, /^fl\b/i,
+    /^room\b/i, /^rm\b/i, /^dept\b/i, /^lot\b/i,
+    /^c\/o\b/i, /^attn\b/i, /^attention\b/i, /^box\b/i,
+  ];
+
+  const stateZipRe = /^[A-Z]{2}(\s+\d{5}(-\d{4})?)?$/;
+  const zipRe = /^\d{5}(-\d{4})?$/;
+  const streetRe = /^\d+\s+/;
+
+  const classified = parts.map((p) => {
+    if (streetRe.test(p)) return { part: p, type: "street" };
+    if (stateZipRe.test(p)) return { part: p, type: "statezone" };
+    if (zipRe.test(p)) return { part: p, type: "zip" };
+    if (noisePatterns.some((re) => re.test(p))) return { part: p, type: "noise" };
+    if (!/\d/.test(p) && p.length <= 30) return { part: p, type: "maybe_city" };
+    return { part: p, type: "unknown" };
+  });
+
+  const street = classified.filter((c) => c.type === "street");
+  const statezone = classified.filter((c) => c.type === "statezone");
+  const zip = classified.filter((c) => c.type === "zip");
+  const maybeCities = classified.filter((c) => c.type === "maybe_city");
+  const city = maybeCities.length > 0 ? [maybeCities[maybeCities.length - 1]] : [];
+
+  const kept = [...street, ...city, ...statezone, ...zip];
+  if (kept.length === 0) return raw;
+
+  return kept.map((c) => c.part).join(", ");
+}
+
+async function geocodeAddress(address: string) {
+  // Try Mapbox first if token is available
+  if (MAPBOX_TOKEN) {
+    const params = new URLSearchParams({
+      q: address,
+      country: "US",
+      types: "address",
+      limit: "1",
+      autocomplete: "false",
+      access_token: MAPBOX_TOKEN
+    });
+    const response = await fetch(`https://api.mapbox.com/search/geocode/v6/forward?${params}`);
+    if (response.ok) {
+      const data = (await response.json()) as { features?: MapboxFeature[] };
+      const f = data.features?.[0];
+      if (f) {
+        return {
+          lat: f.properties.coordinates.latitude,
+          lng: f.properties.coordinates.longitude,
+          display: f.properties.full_address || f.properties.name || address
+        };
+      }
+    }
+    return null;
+  }
+
+  // Fallback to Nominatim if no Mapbox token
+  const url = `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(address)}&countrycodes=us&limit=1`;
+
+  const response = await fetch(url, {
+    headers: {
+      "User-Agent": "ErikPersonalRouter/1.0"
+    }
+  });
+
+  if (!response.ok) {
+    throw new Error(`Geocoding request failed with status ${response.status}`);
+  }
+
+  const data = (await response.json()) as Array<{
+    lat: string;
+    lon: string;
+    display_name: string;
+  }>;
+
+  if (data.length > 0) {
+    return {
+      lat: Number.parseFloat(data[0].lat),
+      lng: Number.parseFloat(data[0].lon),
+      display: data[0].display_name
+    };
+  }
+
+  return null;
+}
+
+function sleep(ms: number) {
+  return new Promise((resolve) => {
+    window.setTimeout(resolve, ms);
+  });
+}
+
+type ManualAddress = {
+  raw: string;
+  validated: string | null;
+  lat: number | null;
+  lng: number | null;
+};
+
+type ManualDuplicateLevel = "raw" | "validated";
+
+type ManualDuplicateAlert = {
+  key: string;
+  level: ManualDuplicateLevel;
+  indexes: number[];
+};
+
+type ManualDuplicateInfo = {
+  key: string;
+  level: ManualDuplicateLevel;
+  message: string;
+  badge: string;
+  tone: string;
+};
+
+type RemovedManualAddress = {
+  entry: ManualAddress;
+  index: number;
+  suggestions: MapboxFeature[];
+};
+
+type ManualAutocompleteResults = Record<number, MapboxFeature[]>;
+
+type MapboxFeature = {
+  properties: {
+    full_address?: string;
+    name?: string;
+    name_preferred?: string;
+    place_formatted?: string;
+    coordinates: {
+      latitude: number;
+      longitude: number;
+    };
+    context?: {
+      place?: { name: string };
+      region?: { region_code: string };
+      postcode?: { name: string };
+    };
+  };
+};
+
+const MAPBOX_TOKEN = process.env.NEXT_PUBLIC_MAPBOX_ACCESS_TOKEN ?? "";
+const AUTOCOMPLETE_DEBOUNCE = 1000;
+const AUTOCOMPLETE_MIN_CHARS = 6;
+const AUTOCOMPLETE_LIMIT = 2;
+
+async function searchMapboxAutocomplete(query: string, proximity?: { lat: number; lng: number }): Promise<MapboxFeature[]> {
+  if (query.trim().length < AUTOCOMPLETE_MIN_CHARS || !MAPBOX_TOKEN) return [];
+  const params = new URLSearchParams({
+    q: query,
+    country: "US",
+    types: "address",
+    limit: String(AUTOCOMPLETE_LIMIT),
+    autocomplete: "true",
+    access_token: MAPBOX_TOKEN
+  });
+  if (proximity) {
+    params.set("proximity", `${proximity.lng},${proximity.lat}`);
+  }
+  const response = await fetch(`https://api.mapbox.com/search/geocode/v6/forward?${params}`);
+  if (!response.ok) return [];
+  const data = (await response.json()) as { features?: MapboxFeature[] };
+  return data.features ?? [];
+}
+
+const ADDRESS_TOKEN_NORMALIZATIONS: Record<string, string> = {
+  n: "north",
+  s: "south",
+  e: "east",
+  w: "west",
+  ne: "northeast",
+  nw: "northwest",
+  se: "southeast",
+  sw: "southwest",
+  st: "street",
+  rd: "road",
+  ave: "avenue",
+  blvd: "boulevard",
+  dr: "drive",
+  ln: "lane",
+  hwy: "highway",
+  pkwy: "parkway",
+  cir: "circle",
+  ct: "court",
+  pl: "place",
+  ter: "terrace",
+  trl: "trail",
+  mt: "mount",
+  ft: "fort"
+};
+
+function normalizeAddressForMatch(value: string) {
+  const rawTokens = value
+    .toLowerCase()
+    .replace(/\b(usa|united states|united states of america)\b/g, "")
+    .replace(/[^a-z0-9]/g, " ")
+    .split(/\s+/)
+    .filter(Boolean);
+
+  const normalizedTokens: string[] = [];
+
+  for (let i = 0; i < rawTokens.length; i += 1) {
+    const token = rawTokens[i];
+
+    if (/^\d{5}$/.test(token) && /^\d{4}$/.test(rawTokens[i + 1] ?? "")) {
+      normalizedTokens.push(token);
+      i += 1;
+      continue;
+    }
+
+    normalizedTokens.push(ADDRESS_TOKEN_NORMALIZATIONS[token] ?? token);
+  }
+
+  return normalizedTokens.join(" ").trim();
+}
+
+function summarizeDuplicateAlerts(addresses: ManualAddress[]) {
+  const rawMatches = new Map<string, number[]>();
+  const validatedMatches = new Map<string, number[]>();
+
+  addresses.forEach((entry, index) => {
+    const rawKey = normalizeAddressForMatch(entry.raw);
+    if (rawKey) {
+      rawMatches.set(rawKey, [...(rawMatches.get(rawKey) ?? []), index]);
+    }
+
+    if (entry.validated) {
+      const validatedKey = normalizeAddressForMatch(entry.validated);
+      if (validatedKey) {
+        validatedMatches.set(validatedKey, [...(validatedMatches.get(validatedKey) ?? []), index]);
+      }
+    }
+  });
+
+  const alerts: ManualDuplicateAlert[] = [];
+
+  validatedMatches.forEach((indexes, key) => {
+    if (indexes.length > 1) {
+      alerts.push({ key, level: "validated", indexes });
+    }
+  });
+
+  rawMatches.forEach((indexes, key) => {
+    if (indexes.length > 1 && !validatedMatches.has(key)) {
+      alerts.push({ key, level: "raw", indexes });
+    }
+  });
+
+  const byIndex = new Map<number, ManualDuplicateInfo>();
+
+  alerts.forEach((alert) => {
+    const rowNumbers = alert.indexes.map((index) => index + 1);
+
+    alert.indexes.forEach((index) => {
+      const peers = rowNumbers.filter((rowNumber) => rowNumber !== index + 1);
+      const duplicateLabel = peers.length > 1 ? `rows ${peers.join(", ")}` : `row ${peers[0]}`;
+      byIndex.set(index, {
+        key: alert.key,
+        level: alert.level,
+        badge: alert.level === "validated" ? "Exact duplicate" : "Possible duplicate",
+        tone: alert.level === "validated" ? "#fca5a5" : "#fcd34d",
+        message: alert.level === "validated"
+          ? `Validated match with ${duplicateLabel}. Review and explicitly keep or remove it before continuing.`
+          : `Raw text closely matches ${duplicateLabel}. OCR may have collapsed apartment or unit detail, so confirm before continuing.`
+      });
+    });
+  });
+
+  return {
+    alerts,
+    byIndex
+  };
+}
+
+function getValidatedDuplicateRemovals(addresses: ManualAddress[]) {
+  const validatedMatches = new Map<string, number[]>();
+
+  addresses.forEach((entry, index) => {
+    if (!entry.validated) return;
+    const validatedKey = normalizeAddressForMatch(entry.validated);
+    if (!validatedKey) return;
+    validatedMatches.set(validatedKey, [...(validatedMatches.get(validatedKey) ?? []), index]);
+  });
+
+  return Array.from(validatedMatches.values()).flatMap((indexes) =>
+    indexes.slice(1).map((index) => ({ removeIndex: index }))
+  );
+}
+
+function getFeatureDisplayAddress(feature: MapboxFeature) {
+  return feature.properties.full_address || feature.properties.name_preferred || feature.properties.name || "";
+}
+
+function getStrongValidationMatch(raw: string, results: MapboxFeature[]) {
+  const normalizedRaw = normalizeAddressForMatch(raw);
+  if (!normalizedRaw) return null;
+
+  const rawTokens = normalizedRaw.split(" ").filter(Boolean);
+  const rawTokenSet = new Set(rawTokens);
+  const rawNumber = rawTokens.find((token) => /\d/.test(token)) ?? null;
+
+  for (const feature of results) {
+    const display = getFeatureDisplayAddress(feature);
+    const normalizedDisplay = normalizeAddressForMatch(display);
+    if (!normalizedDisplay) continue;
+
+    if (normalizedDisplay === normalizedRaw) {
+      return feature;
+    }
+
+    const displayTokens = normalizedDisplay.split(" ").filter(Boolean);
+    const displayTokenSet = new Set(displayTokens);
+    const overlap = rawTokens.filter((token) => displayTokenSet.has(token)).length;
+    const overlapRatio = rawTokens.length > 0 ? overlap / rawTokens.length : 0;
+    const displayNumber = displayTokens.find((token) => /\d/.test(token)) ?? null;
+    const sharesNumber = rawNumber !== null && rawNumber === displayNumber;
+    const displayStartsWithRaw = normalizedDisplay.startsWith(normalizedRaw);
+    const rawStartsWithDisplay = normalizedRaw.startsWith(normalizedDisplay);
+    const missingImportantTokens = rawTokens.filter((token) => token.length >= 4 && !displayTokenSet.has(token)).length;
+
+    if (sharesNumber && overlapRatio >= 0.85 && missingImportantTokens === 0) {
+      return feature;
+    }
+
+    if (sharesNumber && (displayStartsWithRaw || rawStartsWithDisplay) && overlapRatio >= 0.75) {
+      return feature;
+    }
+
+    if (rawTokens.length <= 4 && overlapRatio === 1 && rawTokenSet.size === displayTokenSet.size) {
+      return feature;
+    }
+  }
+
+  return null;
+}
+
+function buildGoogleMapsUrl(stops: Stop[], returnToStart: boolean) {
+  if (stops.length === 0) {
+    return "";
+  }
+
+  const origin = stops[0];
+  const destination = returnToStart ? stops[0] : stops[stops.length - 1];
+  const waypoints = returnToStart ? stops.slice(1) : stops.slice(1, -1);
+  const encode = (stop: Stop) => encodeURIComponent(stop.address);
+
+  let url = `https://www.google.com/maps/dir/?api=1&origin=${encode(origin)}&destination=${encode(destination)}`;
+
+  if (waypoints.length > 0) {
+    url += `&waypoints=${waypoints.map(encode).join("|")}`;
+  }
+
+  url += "&travelmode=driving";
+  return url;
+}
+
+// ── GPX route file builder (for OsmAnd) ─────────────────────────────
+function buildGPX(stops: Stop[], optimizedOrder: number[]) {
+  const ordered = optimizedOrder.map((i) => stops[i]);
+  const date = new Date().toISOString();
+  const escXml = (s: string) =>
+    s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+  let gpx = `<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="ErikPersonalRouter"
+  xmlns="http://www.topografix.com/GPX/1/1"
+  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+  xsi:schemaLocation="http://www.topografix.com/GPX/1/1 http://www.topografix.com/GPX/1/1/gpx.xsd">
+  <metadata>
+    <name>Delivery Route — ${ordered.length - 1} stops — ${new Date().toLocaleDateString()}</name>
+    <time>${date}</time>
+  </metadata>
+  <rte>
+    <name>Delivery Route</name>
+`;
+
+  ordered.forEach((stop, i) => {
+    const label = stop.isDepot
+      ? (i === 0 ? "START — Post Office" : "RETURN — Post Office")
+      : `Stop ${i} — ${escXml(stop.address)}`;
+    gpx += `    <rtept lat="${stop.lat}" lon="${stop.lng}"><name>${label}</name></rtept>\n`;
+  });
+
+  const depot = ordered[0];
+  gpx += `    <rtept lat="${depot.lat}" lon="${depot.lng}"><name>RETURN — Post Office</name></rtept>\n`;
+  gpx += `  </rte>\n</gpx>`;
+  return gpx;
+}
+
+function downloadGPX(stops: Stop[], optimizedOrder: number[]) {
+  const gpx = buildGPX(stops, optimizedOrder);
+  const blob = new Blob([gpx], { type: "application/gpx+xml" });
+  const blobUrl = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = blobUrl;
+  a.download = `delivery-route-${new Date().toISOString().slice(0, 10)}.gpx`;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(blobUrl);
+}
+
+// ── Build Google Maps URLs with Android-correct 8-waypoint limit ────
+function buildSplitRouteUrls(geoStops: Stop[], order: number[]) {
+  const orderedForNav = order.map((i) => geoStops[i]);
+  const deliveryStops = orderedForNav.slice(1);
+  const depot = orderedForNav[0];
+  const urls: string[] = [];
+
+  if (deliveryStops.length <= 8) {
+    urls.push(buildGoogleMapsUrl([depot, ...deliveryStops], true));
+  } else {
+    let cursor = 0;
+    while (cursor < deliveryStops.length) {
+      const isFirst = cursor === 0;
+      const legOrigin = isFirst ? depot : deliveryStops[cursor - 1];
+      const remaining = deliveryStops.length - cursor;
+
+      if (remaining <= 8) {
+        urls.push(buildGoogleMapsUrl([legOrigin, ...deliveryStops.slice(cursor), depot], false));
+        break;
+      } else {
+        const take = remaining === 9 ? 8 : 9;
+        const legStops = deliveryStops.slice(cursor, cursor + take);
+        urls.push(buildGoogleMapsUrl([legOrigin, ...legStops], false));
+        cursor += take;
+      }
+    }
+  }
+
+  return urls;
+}
+
+const styles = {
+  page: {
+    background: "var(--navy)",
+    color: "var(--text)",
+    minHeight: "100vh",
+    padding: "48px 0"
+  },
+  shell: {
+    width: "min(1080px, calc(100% - 32px))",
+    margin: "0 auto"
+  },
+  header: {
+    background: "linear-gradient(135deg, rgba(10, 15, 30, 0.98) 0%, rgba(17, 24, 39, 0.98) 100%)",
+    border: "1px solid rgba(212, 168, 83, 0.18)",
+    borderRadius: 24,
+    padding: 24,
+    display: "flex",
+    alignItems: "center",
+    gap: 16,
+    flexWrap: "wrap" as const,
+    boxShadow: "0 24px 80px rgba(5, 10, 24, 0.45)"
+  },
+  headerIcon: {
+    width: 48,
+    height: 48,
+    borderRadius: 12,
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+    background: "linear-gradient(135deg, var(--gold) 0%, #b8862f 100%)",
+    color: "#08101f",
+    fontSize: 24,
+    fontWeight: 700,
+    flexShrink: 0
+  },
+  headerText: {
+    display: "flex",
+    flexDirection: "column" as const,
+    gap: 4
+  },
+  title: {
+    margin: 0,
+    fontSize: "clamp(1.6rem, 2vw, 2rem)",
+    color: "var(--paper)"
+  },
+  subtitle: {
+    margin: 0,
+    fontSize: 12,
+    color: "var(--muted)",
+    letterSpacing: ".14em",
+    textTransform: "uppercase" as const
+  },
+  body: {
+    marginTop: 20,
+    display: "grid",
+    gap: 20
+  },
+  card: {
+    background: "rgba(12, 18, 34, 0.94)",
+    border: "1px solid rgba(212, 168, 83, 0.12)",
+    borderRadius: 20,
+    padding: 20,
+    boxShadow: "0 18px 48px rgba(5, 10, 24, 0.3)"
+  },
+  sectionLabel: {
+    fontSize: 11,
+    fontWeight: 700,
+    color: "var(--gold)",
+    letterSpacing: ".14em",
+    textTransform: "uppercase" as const,
+    marginBottom: 10
+  },
+  input: {
+    width: "100%",
+    boxSizing: "border-box" as const,
+    padding: "12px 14px",
+    borderRadius: 12,
+    border: "1px solid rgba(212, 168, 83, 0.16)",
+    background: "rgba(6, 10, 20, 0.95)",
+    color: "var(--paper)",
+    fontSize: 14,
+    fontFamily: "var(--font-mono), ui-monospace, monospace"
+  },
+  inputSmall: {
+    width: "100%",
+    boxSizing: "border-box" as const,
+    padding: "10px 12px",
+    borderRadius: 12,
+    border: "1px solid rgba(212, 168, 83, 0.16)",
+    background: "rgba(6, 10, 20, 0.95)",
+    color: "var(--paper)",
+    fontSize: 13,
+    fontFamily: "var(--font-mono), ui-monospace, monospace"
+  },
+  label: {
+    display: "block",
+    marginBottom: 8,
+    color: "var(--muted)",
+    fontSize: 12
+  },
+  button: {
+    borderRadius: 999,
+    border: "1px solid transparent",
+    padding: "10px 18px",
+    fontSize: 13,
+    fontWeight: 600,
+    cursor: "pointer",
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 8,
+    textDecoration: "none",
+    transition: "opacity 0.2s ease"
+  },
+  buttonPrimary: {
+    background: "linear-gradient(135deg, var(--gold) 0%, #b8862f 100%)",
+    color: "#08101f"
+  },
+  buttonSecondary: {
+    background: "rgba(18, 28, 51, 0.95)",
+    color: "var(--paper)",
+    borderColor: "rgba(212, 168, 83, 0.18)"
+  },
+  buttonSuccess: {
+    background: "linear-gradient(135deg, #10b981 0%, #059669 100%)",
+    color: "#f8fafc"
+  },
+  buttonDisabled: {
+    opacity: 0.45,
+    cursor: "not-allowed"
+  },
+  uploadZone: {
+    border: "2px dashed rgba(212, 168, 83, 0.22)",
+    borderRadius: 20,
+    padding: 40,
+    textAlign: "center" as const,
+    cursor: "pointer"
+  },
+  note: {
+    marginTop: 16,
+    padding: 14,
+    borderRadius: 16,
+    background: "rgba(6, 10, 20, 0.88)",
+    color: "var(--muted)",
+    fontSize: 12,
+    lineHeight: 1.7
+  },
+  tableWrap: {
+    overflowX: "auto" as const
+  },
+  table: {
+    width: "100%",
+    borderCollapse: "collapse" as const,
+    fontSize: 12
+  },
+  th: {
+    textAlign: "left" as const,
+    padding: "10px 12px",
+    color: "var(--muted)",
+    fontSize: 10,
+    fontWeight: 700,
+    letterSpacing: ".1em",
+    textTransform: "uppercase" as const,
+    borderBottom: "1px solid rgba(212, 168, 83, 0.12)",
+    background: "rgba(10, 15, 30, 0.96)"
+  },
+  td: {
+    padding: "10px 12px",
+    borderBottom: "1px solid rgba(212, 168, 83, 0.08)",
+    verticalAlign: "top" as const
+  },
+  badge: (color: string) => ({
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    minWidth: 24,
+    height: 24,
+    borderRadius: 999,
+    background: color,
+    color: "#08101f",
+    fontSize: 10,
+    fontWeight: 700,
+    padding: "0 8px"
+  }),
+  tag: {
+    display: "inline-block",
+    borderRadius: 999,
+    padding: "4px 9px",
+    background: "rgba(18, 28, 51, 0.95)",
+    color: "var(--muted)",
+    fontSize: 11
+  },
+  progress: {
+    width: "100%",
+    height: 6,
+    borderRadius: 999,
+    background: "rgba(30, 41, 59, 0.9)",
+    overflow: "hidden" as const,
+    marginTop: 12
+  },
+  progressBar: (pct: number) => ({
+    width: `${pct}%`,
+    height: "100%",
+    background: "linear-gradient(90deg, var(--gold) 0%, #10b981 100%)"
+  }),
+  mapContainer: {
+    width: "100%",
+    height: 380,
+    borderRadius: 20,
+    overflow: "hidden" as const,
+    border: "1px solid rgba(212, 168, 83, 0.14)",
+    background: "rgba(6, 10, 20, 0.95)",
+    position: "relative" as const
+  },
+  emptyState: {
+    display: "flex",
+    flexDirection: "column" as const,
+    alignItems: "center",
+    justifyContent: "center",
+    height: "100%",
+    padding: 40,
+    color: "var(--muted)",
+    gap: 12,
+    textAlign: "center" as const
+  },
+  statusDot: (color: string) => ({
+    display: "inline-block",
+    width: 8,
+    height: 8,
+    borderRadius: "50%",
+    marginRight: 8,
+    background: color
+  }),
+  error: {
+    padding: "12px 16px",
+    borderRadius: 16,
+    border: "1px solid rgba(220, 38, 38, 0.38)",
+    background: "rgba(38, 11, 17, 0.82)",
+    color: "#fecaca",
+    fontSize: 13
+  },
+  warning: {
+    padding: "12px 16px",
+    borderRadius: 16,
+    border: "1px solid rgba(133, 77, 14, 0.5)",
+    background: "rgba(28, 18, 7, 0.82)",
+    fontSize: 12,
+    marginBottom: 12
+  }
+};
+
+function AddressInput({
+  index,
+  entry,
+  onChange,
+  onRemove,
+  onKeepDuplicate,
+  canRemove,
+  proximity,
+  storedSuggestions,
+  onSuggestionsChange,
+  duplicateInfo,
+  duplicateKept
+}: {
+  index: number;
+  entry: ManualAddress;
+  onChange: (index: number, update: Partial<ManualAddress>) => void;
+  onRemove: (index: number) => void;
+  onKeepDuplicate: (index: number) => void;
+  canRemove: boolean;
+  proximity?: { lat: number; lng: number } | null;
+  storedSuggestions: MapboxFeature[];
+  onSuggestionsChange: (index: number, results: MapboxFeature[]) => void;
+  duplicateInfo?: ManualDuplicateInfo;
+  duplicateKept: boolean;
+}) {
+  const [suggestions, setSuggestions] = useState<MapboxFeature[]>(storedSuggestions);
+  const [showSuggestions, setShowSuggestions] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const debounceRef = useRef<number | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const handleClickOutside = (e: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+        setShowSuggestions(false);
+      }
+    };
+    document.addEventListener("mousedown", handleClickOutside);
+    return () => document.removeEventListener("mousedown", handleClickOutside);
+  }, []);
+
+  useEffect(() => {
+    setSuggestions(storedSuggestions);
+  }, [storedSuggestions]);
+
+  const handleChange = (value: string) => {
+    onChange(index, { raw: value, validated: null, lat: null, lng: null });
+    if (debounceRef.current) window.clearTimeout(debounceRef.current);
+    if (value.trim().length < AUTOCOMPLETE_MIN_CHARS) {
+      setSuggestions([]);
+      onSuggestionsChange(index, []);
+      setShowSuggestions(false);
+      return;
+    }
+    setLoading(true);
+    debounceRef.current = window.setTimeout(async () => {
+      try {
+        const results = await searchMapboxAutocomplete(value, proximity ?? undefined);
+        setSuggestions(results);
+        onSuggestionsChange(index, results);
+        setShowSuggestions(results.length > 0);
+      } catch {
+        setSuggestions([]);
+        onSuggestionsChange(index, []);
+      } finally {
+        setLoading(false);
+      }
+    }, AUTOCOMPLETE_DEBOUNCE);
+  };
+
+  const selectSuggestion = (s: MapboxFeature) => {
+    const displayAddr = s.properties.full_address || s.properties.name_preferred || s.properties.name || "";
+    onChange(index, {
+      raw: displayAddr,
+      validated: displayAddr,
+      lat: s.properties.coordinates.latitude,
+      lng: s.properties.coordinates.longitude
+    });
+    setShowSuggestions(false);
+    setSuggestions([]);
+    onSuggestionsChange(index, []);
+  };
+
+  const isValidated = entry.validated !== null;
+  const isDuplicate = Boolean(duplicateInfo);
+
+  const formatSuggestion = (s: MapboxFeature) => {
+    if (s.properties.full_address) return s.properties.full_address;
+    const name = s.properties.name_preferred || s.properties.name || "";
+    const place = s.properties.place_formatted || "";
+    return place ? `${name}, ${place}` : name;
+  };
+
+  return (
+    <div
+      ref={containerRef}
+      style={{
+        position: "relative",
+        display: "flex",
+        gap: 8,
+        alignItems: "flex-start",
+        padding: isDuplicate ? 10 : 0,
+        borderRadius: 16,
+        border: isDuplicate
+          ? `1px solid ${duplicateInfo?.level === "validated" ? "rgba(248, 113, 113, 0.42)" : "rgba(250, 204, 21, 0.34)"}`
+          : "1px solid transparent",
+        background: isDuplicate
+          ? duplicateInfo?.level === "validated"
+            ? "rgba(48, 16, 21, 0.38)"
+            : "rgba(53, 40, 7, 0.24)"
+          : "transparent"
+      }}
+    >
+      <div
+        style={{
+          minWidth: 28,
+          height: 28,
+          borderRadius: 999,
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "center",
+          background: isDuplicate
+            ? duplicateInfo?.level === "validated"
+              ? "rgba(248, 113, 113, 0.18)"
+              : "rgba(250, 204, 21, 0.16)"
+            : isValidated
+              ? "#10b981"
+              : "rgba(18, 28, 51, 0.95)",
+          color: isDuplicate ? (duplicateInfo?.level === "validated" ? "#fecaca" : "#fde68a") : isValidated ? "#08101f" : "var(--muted)",
+          fontSize: 10,
+          fontWeight: 700,
+          marginTop: 8,
+          flexShrink: 0,
+          border: `1px solid ${isDuplicate
+            ? duplicateInfo?.level === "validated"
+              ? "rgba(248, 113, 113, 0.45)"
+              : "rgba(250, 204, 21, 0.4)"
+            : isValidated
+              ? "#10b981"
+              : "rgba(212, 168, 83, 0.18)"}`,
+          transition: "all 0.2s"
+        }}
+      >
+        {isDuplicate ? "!" : isValidated ? "✓" : index + 1}
+      </div>
+      <div style={{ flex: 1, position: "relative" }}>
+        {(duplicateInfo || isValidated) && (
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+              flexWrap: "wrap",
+              marginBottom: 6
+            }}
+          >
+            <span style={{ fontSize: 11, color: "var(--muted)", fontWeight: 700 }}>Row {index + 1}</span>
+            {duplicateInfo ? (
+              <span
+                style={{
+                  fontSize: 10,
+                  fontWeight: 700,
+                  borderRadius: 999,
+                  padding: "4px 8px",
+                  border: `1px solid ${duplicateInfo.level === "validated" ? "rgba(248, 113, 113, 0.4)" : "rgba(250, 204, 21, 0.35)"}`,
+                  color: duplicateInfo.tone,
+                  background: duplicateInfo.level === "validated" ? "rgba(127, 29, 29, 0.2)" : "rgba(113, 63, 18, 0.18)"
+                }}
+              >
+                {duplicateInfo.badge}
+              </span>
+            ) : null}
+            {isValidated && !duplicateInfo ? (
+              <span style={{ fontSize: 10, color: "#86efac", fontWeight: 700 }}>Validated</span>
+            ) : null}
+            {duplicateInfo && duplicateKept ? (
+              <span style={{ fontSize: 10, color: "#86efac", fontWeight: 700 }}>Marked keep</span>
+            ) : null}
+          </div>
+        )}
+        <input
+          style={{
+            ...styles.input,
+            fontSize: 13,
+            padding: "10px 12px",
+            borderColor: isDuplicate
+              ? duplicateInfo?.level === "validated"
+                ? "rgba(248, 113, 113, 0.5)"
+                : "rgba(250, 204, 21, 0.45)"
+              : isValidated
+                ? "rgba(16, 185, 129, 0.4)"
+                : entry.raw.length > 3 && !isValidated
+                  ? "rgba(212, 168, 83, 0.3)"
+                  : "rgba(212, 168, 83, 0.16)",
+            transition: "border-color 0.2s"
+          }}
+          placeholder={`Address ${index + 1} — start typing to search...`}
+          value={entry.raw}
+          onChange={(e) => handleChange(e.target.value)}
+          onFocus={() => {
+            if (suggestions.length > 0) setShowSuggestions(true);
+          }}
+        />
+        {loading && (
+          <div
+            style={{
+              position: "absolute",
+              right: 12,
+              top: "50%",
+              transform: "translateY(-50%)",
+              fontSize: 10,
+              color: "var(--muted)"
+            }}
+          >
+            ···
+          </div>
+        )}
+        {showSuggestions && suggestions.length > 0 && (
+          <div
+            style={{
+              position: "absolute",
+              top: "100%",
+              left: 0,
+              right: 0,
+              zIndex: 50,
+              background: "rgba(10, 15, 30, 0.98)",
+              border: "1px solid rgba(212, 168, 83, 0.22)",
+              borderRadius: 12,
+              marginTop: 4,
+              maxHeight: 200,
+              overflowY: "auto",
+              boxShadow: "0 12px 40px rgba(0,0,0,0.5)"
+            }}
+          >
+            {suggestions.map((s, si) => (
+              <div
+                key={`${s.properties.coordinates.latitude}-${s.properties.coordinates.longitude}-${si}`}
+                style={{
+                  padding: "10px 14px",
+                  fontSize: 12,
+                  color: "var(--paper)",
+                  cursor: "pointer",
+                  borderBottom: "1px solid rgba(212, 168, 83, 0.08)",
+                  lineHeight: 1.4,
+                  transition: "background 0.15s"
+                }}
+                onMouseEnter={(e) => {
+                  (e.currentTarget as HTMLDivElement).style.background = "rgba(212, 168, 83, 0.1)";
+                }}
+                onMouseLeave={(e) => {
+                  (e.currentTarget as HTMLDivElement).style.background = "transparent";
+                }}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  selectSuggestion(s);
+                }}
+              >
+                <span style={{ color: "var(--gold)", marginRight: 6 }}>⌕</span>
+                {formatSuggestion(s)}
+              </div>
+            ))}
+          </div>
+        )}
+        {duplicateInfo && (
+          <div
+            style={{
+              marginTop: 8,
+              padding: "10px 12px",
+              borderRadius: 12,
+              background: duplicateInfo.level === "validated" ? "rgba(69, 10, 10, 0.28)" : "rgba(69, 39, 10, 0.22)",
+              border: `1px solid ${duplicateInfo.level === "validated" ? "rgba(248, 113, 113, 0.26)" : "rgba(250, 204, 21, 0.22)"}`,
+              display: "grid",
+              gap: 8
+            }}
+          >
+            <div style={{ fontSize: 11, color: duplicateInfo.tone, fontWeight: 600 }}>
+              {duplicateInfo.message}
+            </div>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <button
+                type="button"
+                onClick={() => onKeepDuplicate(index)}
+                style={{
+                  ...styles.button,
+                  ...styles.buttonSecondary,
+                  padding: "6px 12px",
+                  fontSize: 11,
+                  borderColor: duplicateKept ? "rgba(16, 185, 129, 0.45)" : "rgba(212, 168, 83, 0.25)",
+                  color: duplicateKept ? "#86efac" : "var(--paper)",
+                  background: duplicateKept ? "rgba(16, 185, 129, 0.12)" : "rgba(212, 168, 83, 0.08)"
+                }}
+              >
+                {duplicateKept ? "Keep confirmed" : "Keep intentionally"}
+              </button>
+              {canRemove && (
+                <button
+                  type="button"
+                  onClick={() => onRemove(index)}
+                  style={{
+                    ...styles.button,
+                    padding: "6px 12px",
+                    fontSize: 11,
+                    borderRadius: 10,
+                    border: "1px solid rgba(248, 113, 113, 0.26)",
+                    background: "rgba(127, 29, 29, 0.18)",
+                    color: "#fecaca"
+                  }}
+                >
+                  Remove duplicate
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+      {canRemove && (
+        <button
+          type="button"
+          onClick={() => onRemove(index)}
+          style={{
+            background: "transparent",
+            border: "1px solid rgba(220, 38, 38, 0.25)",
+            borderRadius: 8,
+            color: "#f87171",
+            cursor: "pointer",
+            padding: "6px 10px",
+            fontSize: 14,
+            marginTop: 6,
+            lineHeight: 1,
+            transition: "all 0.15s",
+            flexShrink: 0
+          }}
+          title="Remove address"
+        >
+          ×
+        </button>
+      )}
+    </div>
+  );
+}
+
+function DepotAutocomplete({
+  value,
+  onChange,
+  proximity
+}: {
+  value: string;
+  onChange: (address: string, geo: { lat: number; lng: number } | null) => void;
+  proximity?: { lat: number; lng: number } | null;
+}) {
+  const [suggestions, setSuggestions] = useState<MapboxFeature[]>([]);
+  const [showSuggestions, setShowSuggestions] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [isValidated, setIsValidated] = useState(false);
+  const debounceRef = useRef<number | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const handleClickOutside = (e: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+        setShowSuggestions(false);
+      }
+    };
+    document.addEventListener("mousedown", handleClickOutside);
+    return () => document.removeEventListener("mousedown", handleClickOutside);
+  }, []);
+
+  const handleChange = (newValue: string) => {
+    onChange(newValue, null);
+    setIsValidated(false);
+    if (debounceRef.current) window.clearTimeout(debounceRef.current);
+    if (newValue.trim().length < AUTOCOMPLETE_MIN_CHARS) {
+      setSuggestions([]);
+      setShowSuggestions(false);
+      return;
+    }
+    setLoading(true);
+    debounceRef.current = window.setTimeout(async () => {
+      try {
+        const results = await searchMapboxAutocomplete(newValue, proximity ?? undefined);
+        setSuggestions(results);
+        setShowSuggestions(results.length > 0);
+      } catch {
+        setSuggestions([]);
+      } finally {
+        setLoading(false);
+      }
+    }, AUTOCOMPLETE_DEBOUNCE);
+  };
+
+  const selectSuggestion = (s: MapboxFeature) => {
+    const displayAddr = s.properties.full_address || s.properties.name_preferred || s.properties.name || "";
+    onChange(displayAddr, {
+      lat: s.properties.coordinates.latitude,
+      lng: s.properties.coordinates.longitude
+    });
+    setIsValidated(true);
+    setShowSuggestions(false);
+    setSuggestions([]);
+  };
+
+  const formatSuggestion = (s: MapboxFeature) => {
+    if (s.properties.full_address) return s.properties.full_address;
+    const name = s.properties.name_preferred || s.properties.name || "";
+    const place = s.properties.place_formatted || "";
+    return place ? `${name}, ${place}` : name;
+  };
+
+  return (
+    <div ref={containerRef} style={{ position: "relative" }}>
+      <div style={{ position: "relative" }}>
+        <input
+          style={{
+            ...styles.input,
+            paddingRight: 36,
+            borderColor: isValidated
+              ? "rgba(16, 185, 129, 0.4)"
+              : "rgba(212, 168, 83, 0.16)",
+            transition: "border-color 0.2s"
+          }}
+          placeholder="e.g. 123 Main St, Anytown, GA 30101"
+          value={value}
+          onChange={(e) => handleChange(e.target.value)}
+          onFocus={() => {
+            if (suggestions.length > 0) setShowSuggestions(true);
+          }}
+        />
+        <div style={{
+          position: "absolute",
+          right: 12,
+          top: "50%",
+          transform: "translateY(-50%)",
+          fontSize: 12
+        }}>
+          {loading ? <span style={{ color: "var(--muted)" }}>···</span>
+            : isValidated ? <span style={{ color: "#10b981" }}>✓</span>
+            : null}
+        </div>
+      </div>
+      {showSuggestions && suggestions.length > 0 && (
+        <div
+          style={{
+            position: "absolute",
+            top: "100%",
+            left: 0,
+            right: 0,
+            zIndex: 50,
+            background: "rgba(10, 15, 30, 0.98)",
+            border: "1px solid rgba(212, 168, 83, 0.22)",
+            borderRadius: 12,
+            marginTop: 4,
+            maxHeight: 200,
+            overflowY: "auto",
+            boxShadow: "0 12px 40px rgba(0,0,0,0.5)"
+          }}
+        >
+          {suggestions.map((s, si) => (
+            <div
+              key={`depot-${s.properties.coordinates.latitude}-${s.properties.coordinates.longitude}-${si}`}
+              style={{
+                padding: "10px 14px",
+                fontSize: 12,
+                color: "var(--paper)",
+                cursor: "pointer",
+                borderBottom: "1px solid rgba(212, 168, 83, 0.08)",
+                lineHeight: 1.4,
+                transition: "background 0.15s"
+              }}
+              onMouseEnter={(e) => {
+                (e.currentTarget as HTMLDivElement).style.background = "rgba(212, 168, 83, 0.1)";
+              }}
+              onMouseLeave={(e) => {
+                (e.currentTarget as HTMLDivElement).style.background = "transparent";
+              }}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                selectSuggestion(s);
+              }}
+            >
+              <span style={{ color: "var(--gold)", marginRight: 6 }}>⌕</span>
+              {formatSuggestion(s)}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function RouteMap({
+  stops,
+  optimizedOrder,
+  depot
+}: {
+  stops: Stop[];
+  optimizedOrder: number[] | null;
+  depot: number;
+}) {
+  if (!stops.length) {
+    return (
+      <div style={styles.mapContainer}>
+        <div style={styles.emptyState}>
+          <svg width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="#475569" strokeWidth="1.5">
+            <path d="M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7z" />
+            <circle cx="12" cy="9" r="2.5" />
+          </svg>
+          <span>Upload a CSV to preview the route map.</span>
+        </div>
+      </div>
+    );
+  }
+
+  const allPoints = stops.filter(
+    (stop): stop is Stop & { lat: number; lng: number } => stop.lat !== null && stop.lng !== null
+  );
+
+  if (!allPoints.length) {
+    return null;
+  }
+
+  const lats = allPoints.map((point) => point.lat);
+  const lngs = allPoints.map((point) => point.lng);
+  const minLat = Math.min(...lats);
+  const maxLat = Math.max(...lats);
+  const minLng = Math.min(...lngs);
+  const maxLng = Math.max(...lngs);
+  const pad = 0.15;
+  const latRange = maxLat - minLat || 0.01;
+  const lngRange = maxLng - minLng || 0.01;
+  const width = 860;
+  const height = 360;
+
+  const toX = (lng: number) => pad * width + ((lng - minLng) / lngRange) * width * (1 - 2 * pad);
+  const toY = (lat: number) => height - (pad * height + ((lat - minLat) / latRange) * height * (1 - 2 * pad));
+
+  const orderedStops = optimizedOrder
+    ? optimizedOrder.map((index) => stops[index]).filter((stop): stop is Stop & { lat: number; lng: number } => stop.lat !== null && stop.lng !== null)
+    : allPoints;
+
+  return (
+    <div style={styles.mapContainer}>
+      <svg width="100%" height="100%" viewBox={`0 0 ${width} ${height}`} aria-label="Optimized route map">
+        <defs>
+          <pattern id="router-grid" width="40" height="40" patternUnits="userSpaceOnUse">
+            <path d="M 40 0 L 0 0 0 40" fill="none" stroke="rgba(212, 168, 83, 0.08)" strokeWidth="0.5" />
+          </pattern>
+        </defs>
+        <rect width="100%" height="100%" fill="url(#router-grid)" />
+
+        {optimizedOrder && orderedStops.length > 1 ? (
+          <>
+            {orderedStops.map((stop, index) => {
+              if (index === 0) {
+                return null;
+              }
+
+              const previousStop = orderedStops[index - 1];
+
+              return (
+                <line
+                  key={`line-${index}`}
+                  x1={toX(previousStop.lng)}
+                  y1={toY(previousStop.lat)}
+                  x2={toX(stop.lng)}
+                  y2={toY(stop.lat)}
+                  stroke="var(--gold)"
+                  strokeWidth="2"
+                  strokeOpacity="0.65"
+                  strokeDasharray="6,3"
+                />
+              );
+            })}
+            <line
+              x1={toX(orderedStops[orderedStops.length - 1].lng)}
+              y1={toY(orderedStops[orderedStops.length - 1].lat)}
+              x2={toX(orderedStops[0].lng)}
+              y2={toY(orderedStops[0].lat)}
+              stroke="var(--gold)"
+              strokeWidth="2"
+              strokeOpacity="0.28"
+              strokeDasharray="3,6"
+            />
+          </>
+        ) : null}
+
+        {orderedStops.map((stop, index) => {
+          const isDepot = optimizedOrder ? optimizedOrder[index] === depot : index === depot;
+          const x = toX(stop.lng);
+          const y = toY(stop.lat);
+
+          return (
+            <g key={`stop-${index}`}>
+              <circle
+                cx={x}
+                cy={y}
+                r={isDepot ? 10 : 7}
+                fill={isDepot ? "#10b981" : "var(--gold)"}
+                stroke="#08101f"
+                strokeWidth="2"
+              />
+              <text
+                x={x}
+                y={y + 1}
+                textAnchor="middle"
+                dominantBaseline="middle"
+                fill="#08101f"
+                fontSize={isDepot ? 8 : 7}
+                fontWeight="700"
+                fontFamily="var(--font-mono), ui-monospace, monospace"
+              >
+                {isDepot ? "PO" : index}
+              </text>
+            </g>
+          );
+        })}
+      </svg>
+
+      <div
+        style={{
+          position: "absolute",
+          left: 12,
+          bottom: 12,
+          display: "flex",
+          gap: 16,
+          fontSize: 10,
+          color: "var(--muted)",
+          flexWrap: "wrap"
+        }}
+      >
+        <span>
+          <span style={styles.statusDot("#10b981")} />
+          Post Office
+        </span>
+        <span>
+          <span style={styles.statusDot("var(--gold)")} />
+          Delivery Stop
+        </span>
+      </div>
+    </div>
+  );
+}
+
+export function PersonalRouterClient() {
+  const [step, setStep] = useState<Step>("upload");
+  const [inputMode, setInputMode] = useState<"csv" | "manual" | "scan">("manual");
+  const [userLocation, setUserLocation] = useState<{ lat: number; lng: number } | null>(null);
+  const [manualAddresses, setManualAddresses] = useState<ManualAddress[]>(
+    Array.from({ length: 5 }, () => ({ raw: "", validated: null, lat: null, lng: null }))
+  );
+  const [manualAutocompleteResults, setManualAutocompleteResults] = useState<ManualAutocompleteResults>({});
+  const [csvData, setCsvData] = useState<CsvData | null>(null);
+  const [columnMap, setColumnMap] = useState<ColumnMap>({});
+  const [depotAddress, setDepotAddress] = useState("");
+  const [depotGeo, setDepotGeo] = useState<{ lat: number; lng: number } | null>(null);
+  const [stops, setStops] = useState<Stop[]>([]);
+  const [optimizedOrder, setOptimizedOrder] = useState<number[] | null>(null);
+  const [geocodeProgress, setGeocodeProgress] = useState(0);
+  const [geocodeStatus, setGeocodeStatus] = useState("");
+  const [routeUrls, setRouteUrls] = useState<string[]>([]);
+  const [emailAddr, setEmailAddr] = useState("");
+  const [error, setError] = useState("");
+  const [totalDistance, setTotalDistance] = useState(0);
+  const [copiedIdx, setCopiedIdx] = useState<string | null>(null);
+  const [failedEdits, setFailedEdits] = useState<Record<number, string>>({});
+  const [rerunning, setRerunning] = useState(false);
+  const [prevalidatedCoords, setPrevalidatedCoords] = useState<Array<{ address: string; lat: number; lng: number }> | null>(null);
+  const [sendState, setSendState] = useState<SendState>("idle");
+  const [sendFeedback, setSendFeedback] = useState<{ type: "success" | "error"; message: string } | null>(null);
+  const [manualDuplicateKeeps, setManualDuplicateKeeps] = useState<Record<number, string>>({});
+  const [recentlyRemovedManual, setRecentlyRemovedManual] = useState<{
+    rows: RemovedManualAddress[];
+    reason: "manual" | "auto-validated-duplicate";
+  } | null>(null);
+  const [manualValidationState, setManualValidationState] = useState<{
+    running: boolean;
+    total: number;
+    completed: number;
+    attempted: boolean;
+  }>({
+    running: false,
+    total: 0,
+    completed: 0,
+    attempted: false
+  });
+  const fileRef = useRef<HTMLInputElement | null>(null);
+  const sendResetRef = useRef<number | null>(null);
+  const validationPassIdRef = useRef(0);
+  const manualAddressesRef = useRef(manualAddresses);
+
+  // Grab user location on mount for proximity-biased autocomplete
+  useEffect(() => {
+    if (navigator.geolocation) {
+      navigator.geolocation.getCurrentPosition(
+        (pos) => setUserLocation({ lat: pos.coords.latitude, lng: pos.coords.longitude }),
+        () => {} // silently ignore denied/unavailable
+      );
+    }
+    // Restore last depot from localStorage
+    try {
+      const saved = localStorage.getItem("erikrouter_depot");
+      if (saved) {
+        const parsed = JSON.parse(saved) as { address: string; lat: number; lng: number };
+        if (parsed.address && parsed.lat && parsed.lng) {
+          setDepotAddress(parsed.address);
+          setDepotGeo({ lat: parsed.lat, lng: parsed.lng });
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    manualAddressesRef.current = manualAddresses;
+  }, [manualAddresses]);
+
+  const handleFile = useCallback((event: { target: { files?: File[] | FileList | null } }) => {
+    const file = event.target.files?.[0];
+
+    if (!file) {
+      return;
+    }
+
+    setError("");
+
+    const reader = new FileReader();
+    reader.onload = (loadEvent) => {
+      try {
+        const parsed = parseCSV(String(loadEvent.target?.result ?? ""));
+
+        if (!parsed.rows.length) {
+          setError("CSV appears empty. Check the file and try again.");
+          return;
+        }
+
+        if (parsed.rows.length > 60) {
+          setError("CSV has more than 60 rows. Trim to 50 delivery addresses max.");
+          return;
+        }
+
+        setCsvData(parsed);
+        setColumnMap(detectColumns(parsed.headers));
+        setStep("mapping");
+      } catch {
+        setError("Could not parse CSV. Check formatting and try again.");
+      }
+    };
+    reader.readAsText(file);
+  }, []);
+
+  const updateManualAddress = useCallback((index: number, update: Partial<ManualAddress>) => {
+    setManualAddresses((prev) => {
+      const next = [...prev];
+      next[index] = { ...next[index], ...update };
+      return next;
+    });
+    setManualDuplicateKeeps((prev) => {
+      if (!(index in prev)) return prev;
+      const next = { ...prev };
+      delete next[index];
+      return next;
+    });
+  }, []);
+
+  const updateManualSuggestions = useCallback((index: number, results: MapboxFeature[]) => {
+    setManualAutocompleteResults((prev) => {
+      if (results.length === 0) {
+        if (!(index in prev)) return prev;
+        const next = { ...prev };
+        delete next[index];
+        return next;
+      }
+      return { ...prev, [index]: results };
+    });
+  }, []);
+
+  const removeManualAddressBatch = useCallback((rowsToRemove: RemovedManualAddress[], reason: "manual" | "auto-validated-duplicate") => {
+    if (rowsToRemove.length === 0) return;
+
+    const sortedRows = [...rowsToRemove].sort((a, b) => a.index - b.index);
+    const removalIndexSet = new Set(sortedRows.map((row) => row.index));
+
+    setRecentlyRemovedManual({
+      rows: sortedRows,
+      reason
+    });
+
+    setManualAddresses((prev) => prev.filter((_, index) => !removalIndexSet.has(index)));
+    setManualAutocompleteResults((prev) => {
+      const next: ManualAutocompleteResults = {};
+      Object.entries(prev).forEach(([key, value]) => {
+        const numericKey = Number(key);
+        if (removalIndexSet.has(numericKey)) {
+          return;
+        }
+
+        const shift = sortedRows.filter((row) => row.index < numericKey).length;
+        next[numericKey - shift] = value;
+      });
+      return next;
+    });
+    setManualDuplicateKeeps((prev) => {
+      const next: Record<number, string> = {};
+      Object.entries(prev).forEach(([key, value]) => {
+        const numericKey = Number(key);
+        if (removalIndexSet.has(numericKey)) {
+          return;
+        }
+
+        const shift = sortedRows.filter((row) => row.index < numericKey).length;
+        next[numericKey - shift] = value;
+      });
+      return next;
+    });
+  }, []);
+
+  const removeManualAddress = useCallback((index: number) => {
+    const removedEntry = manualAddressesRef.current[index];
+    if (!removedEntry) return;
+
+    removeManualAddressBatch([
+      {
+        entry: removedEntry,
+        index,
+        suggestions: manualAutocompleteResults[index] ?? []
+      }
+    ], "manual");
+  }, [manualAutocompleteResults, removeManualAddressBatch]);
+
+  const undoRemoveManualAddress = useCallback(() => {
+    if (!recentlyRemovedManual) return;
+
+    const restoreIndex = (collapsedIndex: number) => {
+      let expandedIndex = collapsedIndex;
+      recentlyRemovedManual.rows.forEach((row) => {
+        if (row.index <= expandedIndex) {
+          expandedIndex += 1;
+        }
+      });
+      return expandedIndex;
+    };
+
+    setManualAddresses((prev) => {
+      const next = [...prev];
+      recentlyRemovedManual.rows.forEach((row) => {
+        next.splice(Math.min(row.index, next.length), 0, row.entry);
+      });
+      return next.slice(0, 60);
+    });
+    setManualAutocompleteResults((prev) => {
+      const next: ManualAutocompleteResults = {};
+      Object.entries(prev).forEach(([key, value]) => {
+        const numericKey = Number(key);
+        next[restoreIndex(numericKey)] = value;
+      });
+      recentlyRemovedManual.rows.forEach((row) => {
+        if (row.suggestions.length > 0) {
+          next[row.index] = row.suggestions;
+        }
+      });
+      return next;
+    });
+    setManualDuplicateKeeps((prev) => {
+      const next: Record<number, string> = {};
+      Object.entries(prev).forEach(([key, value]) => {
+        const numericKey = Number(key);
+        next[restoreIndex(numericKey)] = value;
+      });
+      return next;
+    });
+    setRecentlyRemovedManual(null);
+  }, [recentlyRemovedManual]);
+
+  const addManualRows = useCallback((count: number) => {
+    setManualAddresses((prev) => {
+      const remaining = 60 - prev.length;
+      const toAdd = Math.min(count, remaining);
+      if (toAdd <= 0) return prev;
+      return [...prev, ...Array.from({ length: toAdd }, () => ({ raw: "", validated: null, lat: null, lng: null }))];
+    });
+  }, []);
+
+  const validManualCount = manualAddresses.filter((a) => a.validated !== null).length;
+  const filledManualCount = manualAddresses.filter((a) => a.raw.trim().length > 0).length;
+  const unresolvedManualCount = manualAddresses.filter((a) => a.raw.trim().length > 0 && a.validated === null).length;
+  const manualDuplicateSummary = useMemo(() => summarizeDuplicateAlerts(manualAddresses), [manualAddresses]);
+  const unresolvedManualDuplicates = useMemo(
+    () => Array.from(manualDuplicateSummary.byIndex.entries()).filter(([index, info]) => manualDuplicateKeeps[index] !== info.key),
+    [manualDuplicateKeeps, manualDuplicateSummary]
+  );
+  const blockingManualDuplicateCount = unresolvedManualDuplicates.length;
+  const exactValidatedDuplicateCount = manualDuplicateSummary.alerts.filter((alert) => alert.level === "validated").length;
+  const hintedDuplicateCount = manualDuplicateSummary.alerts.filter((alert) => alert.level === "raw").length;
+
+  const markManualDuplicateKept = useCallback((index: number) => {
+    const duplicateInfo = manualDuplicateSummary.byIndex.get(index);
+    if (!duplicateInfo) return;
+    setManualDuplicateKeeps((prev) => ({ ...prev, [index]: duplicateInfo.key }));
+  }, [manualDuplicateSummary]);
+
+  const collapseValidatedDuplicates = useCallback(() => {
+    const removals = getValidatedDuplicateRemovals(manualAddressesRef.current);
+    if (removals.length === 0) return 0;
+
+    removeManualAddressBatch(
+      removals.map(({ removeIndex }) => ({
+        entry: manualAddressesRef.current[removeIndex],
+        index: removeIndex,
+        suggestions: manualAutocompleteResults[removeIndex] ?? []
+      })).filter((row): row is RemovedManualAddress => Boolean(row.entry)),
+      "auto-validated-duplicate"
+    );
+
+    return removals.length;
+  }, [manualAutocompleteResults, removeManualAddressBatch]);
+
+  const runManualValidationPass = useCallback(async (targetIndexes?: number[]) => {
+    const indexFilter = targetIndexes ? new Set(targetIndexes) : null;
+    const pendingRows = manualAddresses
+      .map((entry, index) => ({ entry, index }))
+      .filter(({ entry, index }) => {
+        if (indexFilter && !indexFilter.has(index)) {
+          return false;
+        }
+
+        return entry.raw.trim().length > 0 && entry.validated === null;
+      });
+
+    setManualValidationState({
+      running: true,
+      total: pendingRows.length,
+      completed: 0,
+      attempted: true
+    });
+
+    if (pendingRows.length === 0) {
+      collapseValidatedDuplicates();
+      setManualValidationState({
+        running: false,
+        total: pendingRows.length,
+        completed: pendingRows.length,
+        attempted: true
+      });
+      return;
+    }
+
+    if (!MAPBOX_TOKEN) {
+      setManualValidationState({
+        running: false,
+        total: pendingRows.length,
+        completed: pendingRows.length,
+        attempted: true
+      });
+      return;
+    }
+
+    const passId = validationPassIdRef.current + 1;
+    validationPassIdRef.current = passId;
+    let completed = 0;
+
+    for (const { entry, index } of pendingRows) {
+      if (validationPassIdRef.current !== passId) {
+        return;
+      }
+
+      const latestEntry = manualAddressesRef.current[index];
+      if (!latestEntry || latestEntry.validated !== null || latestEntry.raw.trim() !== entry.raw.trim()) {
+        completed += 1;
+        setManualValidationState({
+          running: true,
+          total: pendingRows.length,
+          completed,
+          attempted: true
+        });
+        continue;
+      }
+
+      try {
+        const results = await searchMapboxAutocomplete(entry.raw, userLocation ?? undefined);
+        if (validationPassIdRef.current !== passId) {
+          return;
+        }
+
+        updateManualSuggestions(index, results);
+        const strongMatch = getStrongValidationMatch(entry.raw, results);
+        if (strongMatch) {
+          const displayAddr = getFeatureDisplayAddress(strongMatch);
+          updateManualAddress(index, {
+            raw: displayAddr,
+            validated: displayAddr,
+            lat: strongMatch.properties.coordinates.latitude,
+            lng: strongMatch.properties.coordinates.longitude
+          });
+        }
+      } catch {
+        if (validationPassIdRef.current !== passId) {
+          return;
+        }
+        updateManualSuggestions(index, []);
+      }
+
+      completed += 1;
+      setManualValidationState({
+        running: true,
+        total: pendingRows.length,
+        completed,
+        attempted: true
+      });
+    }
+
+    if (validationPassIdRef.current === passId) {
+      collapseValidatedDuplicates();
+      setManualValidationState({
+        running: false,
+        total: pendingRows.length,
+        completed: pendingRows.length,
+        attempted: true
+      });
+    }
+  }, [collapseValidatedDuplicates, manualAddresses, updateManualAddress, updateManualSuggestions, userLocation]);
+
+  const handleReviewAndValidate = useCallback(() => {
+    setInputMode("manual");
+    void runManualValidationPass();
+  }, [runManualValidationPass]);
+
+  const retryUnresolvedManualAddresses = useCallback(() => {
+    const unresolvedIndexes = manualAddresses
+      .map((entry, index) => ({ entry, index }))
+      .filter(({ entry }) => entry.raw.trim().length > 0 && entry.validated === null)
+      .map(({ index }) => index);
+
+    void runManualValidationPass(unresolvedIndexes);
+  }, [manualAddresses, runManualValidationPass]);
+
+  const proceedFromManual = useCallback(() => {
+    if (blockingManualDuplicateCount > 0) return;
+    // Build addresses from validated manual entries and skip to review
+    const validEntries = manualAddresses.filter((a) => a.validated !== null);
+    if (validEntries.length === 0) return;
+    // Store as CSV-like data so the rest of the pipeline works
+    setCsvData({
+      headers: ["Full Address"],
+      rows: validEntries.map((a) => [a.validated!])
+    });
+    setColumnMap({ fullIdx: 0 });
+    // Store pre-validated coords so runOptimize can skip geocoding
+    setPrevalidatedCoords(
+      validEntries.map((a) => ({ address: a.validated!, lat: a.lat!, lng: a.lng! }))
+    );
+    setStep("review");
+  }, [blockingManualDuplicateCount, manualAddresses]);
+
+  const updateMapping = (field: keyof ColumnMap, value: string) => {
+    setColumnMap((previous) => ({
+      ...previous,
+      [field]: Number.parseInt(value, 10)
+    }));
+  };
+
+  const buildAddresses = useCallback(() => {
+    if (!csvData) {
+      return [];
+    }
+
+    const { rows } = csvData;
+    const { streetIdx = -1, cityIdx = -1, stateIdx = -1, zipIdx = -1, fullIdx = -1 } = columnMap;
+
+    return rows
+      .map((row) => {
+        if (fullIdx >= 0 && row[fullIdx]) {
+          return row[fullIdx].trim();
+        }
+
+        const parts = [];
+        if (streetIdx >= 0 && row[streetIdx]) parts.push(row[streetIdx].trim());
+        if (cityIdx >= 0 && row[cityIdx]) parts.push(row[cityIdx].trim());
+        if (stateIdx >= 0 && row[stateIdx]) parts.push(row[stateIdx].trim());
+        if (zipIdx >= 0 && row[zipIdx]) parts.push(row[zipIdx].trim());
+        return parts.join(", ");
+      })
+      .filter(Boolean);
+  }, [columnMap, csvData]);
+
+  // ── Duplicate address detection ─────────────────────────────────
+  const duplicates = useCallback(() => {
+    const addrs = buildAddresses();
+    const normalized = addrs.map((a) => a.toLowerCase().replace(/[\s,]+/g, " ").trim());
+    const seen: Record<string, number> = {};
+    const dupes: string[] = [];
+    normalized.forEach((n, i) => {
+      if (seen[n] !== undefined) {
+        if (!dupes.includes(addrs[seen[n]])) dupes.push(addrs[seen[n]]);
+        if (!dupes.includes(addrs[i])) dupes.push(addrs[i]);
+      } else {
+        seen[n] = i;
+      }
+    });
+    return dupes;
+  }, [buildAddresses]);
+
+  // ── Copy to clipboard with feedback ─────────────────────────────
+  const copyToClipboard = async (text: string, idx: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedIdx(idx);
+      window.setTimeout(() => setCopiedIdx(null), 2000);
+    } catch {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+      setCopiedIdx(idx);
+      window.setTimeout(() => setCopiedIdx(null), 2000);
+    }
+  };
+
+  // ── Rerun failed addresses with corrections ─────────────────────
+  const rerunFailed = useCallback(async () => {
+    setRerunning(true);
+
+    const failedStops = stops
+      .map((s, i) => ({ ...s, originalIndex: i }))
+      .filter((s) => s.status === "failed");
+
+    const updatedStops = [...stops];
+    const newSuccesses: number[] = [];
+
+    for (let i = 0; i < failedStops.length; i += 1) {
+      const fs = failedStops[i];
+      const corrected = (failedEdits[fs.originalIndex] || "").trim();
+      if (!corrected) continue;
+
+      const cleaned = cleanAddress(corrected);
+      let geo = await geocodeAddress(cleaned);
+      if (!geo && cleaned !== corrected) {
+        geo = await geocodeAddress(corrected);
+      }
+
+      if (geo) {
+        updatedStops[fs.originalIndex] = {
+          address: corrected,
+          lat: geo.lat,
+          lng: geo.lng,
+          isDepot: false,
+          status: "ok"
+        };
+        newSuccesses.push(fs.originalIndex);
+      }
+
+      if (i < failedStops.length - 1) await sleep(50);
+    }
+
+    if (newSuccesses.length > 0) {
+      setStops(updatedStops);
+
+      const geoStops = updatedStops.filter(
+        (s): s is Stop & { lat: number; lng: number } => s.lat !== null && s.lng !== null
+      );
+      const order = optimizeRoute(geoStops, 0);
+      setOptimizedOrder(order);
+
+      let dist = 0;
+      for (let i = 0; i < order.length - 1; i += 1) {
+        dist += haversine(
+          geoStops[order[i]].lat, geoStops[order[i]].lng,
+          geoStops[order[i + 1]].lat, geoStops[order[i + 1]].lng
+        );
+      }
+      dist += haversine(
+        geoStops[order[order.length - 1]].lat, geoStops[order[order.length - 1]].lng,
+        geoStops[order[0]].lat, geoStops[order[0]].lng
+      );
+      setTotalDistance(dist);
+
+      setRouteUrls(buildSplitRouteUrls(geoStops, order));
+
+      const newEdits = { ...failedEdits };
+      newSuccesses.forEach((idx) => delete newEdits[idx]);
+      setFailedEdits(newEdits);
+    }
+
+    setRerunning(false);
+  }, [stops, failedEdits]);
+
+  const runOptimize = useCallback(async () => {
+    setStep("optimizing");
+    setError("");
+    setGeocodeProgress(0);
+
+    try {
+      // ── Resolve depot coordinates ──────────────────────────────────
+      let depotLat: number;
+      let depotLng: number;
+
+      if (depotGeo) {
+        // Depot was validated via Mapbox autocomplete
+        depotLat = depotGeo.lat;
+        depotLng = depotGeo.lng;
+      } else {
+        // Fallback: geocode depot via Mapbox (or Nominatim if no token)
+        setGeocodeStatus("Geocoding post office...");
+        const depotResult = await geocodeAddress(depotAddress);
+        if (!depotResult) {
+          setError("Could not geocode post office address. Check it and try again.");
+          setStep("review");
+          return;
+        }
+        depotLat = depotResult.lat;
+        depotLng = depotResult.lng;
+      }
+
+      const allStops: Stop[] = [
+        {
+          address: depotAddress,
+          lat: depotLat,
+          lng: depotLng,
+          isDepot: true,
+          status: "ok"
+        }
+      ];
+
+      if (prevalidatedCoords) {
+        // ── Manual entry path: coords already validated via Mapbox ──
+        setGeocodeStatus("Loading pre-validated addresses...");
+        for (let index = 0; index < prevalidatedCoords.length; index += 1) {
+          setGeocodeProgress(((index + 1) / prevalidatedCoords.length) * 100);
+          const pv = prevalidatedCoords[index];
+          allStops.push({
+            address: pv.address,
+            lat: pv.lat,
+            lng: pv.lng,
+            isDepot: false,
+            status: "ok"
+          });
+        }
+      } else {
+        // ── CSV path: geocode each address via Mapbox ────────────────
+        const addresses = buildAddresses();
+
+        for (let index = 0; index < addresses.length; index += 1) {
+          setGeocodeStatus(`Geocoding ${index + 1} of ${addresses.length}...`);
+          setGeocodeProgress(((index + 1) / addresses.length) * 100);
+
+          try {
+            const cleaned = cleanAddress(addresses[index]);
+            let geo = await geocodeAddress(cleaned);
+
+            if (!geo && cleaned !== addresses[index]) {
+              geo = await geocodeAddress(addresses[index]);
+            }
+
+            if (geo) {
+              allStops.push({
+                address: addresses[index],
+                lat: geo.lat,
+                lng: geo.lng,
+                isDepot: false,
+                status: "ok"
+              });
+            } else {
+              allStops.push({
+                address: addresses[index],
+                lat: null,
+                lng: null,
+                isDepot: false,
+                status: "failed"
+              });
+            }
+          } catch {
+            allStops.push({
+              address: addresses[index],
+              lat: null,
+              lng: null,
+              isDepot: false,
+              status: "failed"
+            });
+          }
+        }
+      }
+
+      setStops(allStops);
+      setGeocodeStatus("Optimizing route...");
+
+      const geocodedStops = allStops.filter(
+        (stop): stop is Stop & { lat: number; lng: number } => stop.lat !== null && stop.lng !== null
+      );
+      const order = optimizeRoute(geocodedStops, 0);
+      setOptimizedOrder(order);
+
+      let distance = 0;
+      for (let index = 0; index < order.length - 1; index += 1) {
+        distance += haversine(
+          geocodedStops[order[index]].lat,
+          geocodedStops[order[index]].lng,
+          geocodedStops[order[index + 1]].lat,
+          geocodedStops[order[index + 1]].lng
+        );
+      }
+
+      if (order.length > 1) {
+        distance += haversine(
+          geocodedStops[order[order.length - 1]].lat,
+          geocodedStops[order[order.length - 1]].lng,
+          geocodedStops[order[0]].lat,
+          geocodedStops[order[0]].lng
+        );
+      }
+      setTotalDistance(distance);
+
+      setRouteUrls(buildSplitRouteUrls(geocodedStops, order));
+      setStep("result");
+    } catch {
+      setError("The route optimizer hit a geocoding issue. Please retry in a moment.");
+      setStep("review");
+    }
+  }, [buildAddresses, depotAddress, depotGeo, prevalidatedCoords]);
+
+  const failedCount = stops.filter((stop) => stop.status === "failed").length;
+  const successCount = stops.filter((stop) => stop.status === "ok" && !stop.isDepot).length;
+  const geocodedStops = stops.filter(
+    (stop): stop is Stop & { lat: number; lng: number } => stop.lat !== null && stop.lng !== null
+  );
+
+  const clearSendReset = useCallback(() => {
+    if (sendResetRef.current !== null) {
+      window.clearTimeout(sendResetRef.current);
+      sendResetRef.current = null;
+    }
+  }, []);
+
+  const scheduleSendReset = useCallback(
+    (delay: number) => {
+      clearSendReset();
+      sendResetRef.current = window.setTimeout(() => {
+        setSendState("idle");
+        setSendFeedback(null);
+        sendResetRef.current = null;
+      }, delay);
+    },
+    [clearSendReset]
+  );
+
+  const handleSendLinks = useCallback(async () => {
+    const trimmedEmail = emailAddr.trim();
+
+    if (!emailPattern.test(trimmedEmail) || routeUrls.length === 0 || successCount <= 0 || sendState === "sending") {
+      return;
+    }
+
+    clearSendReset();
+    setSendState("sending");
+    setSendFeedback(null);
+
+    try {
+      const response = await fetch("/api/send-route", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          email: trimmedEmail,
+          routeUrls,
+          stopCount: successCount
+        })
+      });
+
+      const data = (await response.json().catch(() => null)) as { error?: string } | null;
+
+      if (!response.ok) {
+        throw new Error(data?.error?.trim() || "Couldn't send email. Please try again.");
+      }
+
+      setSendState("sent");
+      setSendFeedback({ type: "success", message: "Route email sent" });
+      scheduleSendReset(2800);
+    } catch (sendError) {
+      setSendState("error");
+      setSendFeedback({
+        type: "error",
+        message:
+          sendError instanceof Error && sendError.message.trim()
+            ? sendError.message
+            : "Couldn't send email. Please try again."
+      });
+      scheduleSendReset(2200);
+    }
+  }, [clearSendReset, emailAddr, routeUrls, scheduleSendReset, sendState, successCount]);
+
+  useEffect(
+    () => () => {
+      clearSendReset();
+    },
+    [clearSendReset]
+  );
+
+  const reset = () => {
+    setStep("upload");
+    setInputMode("manual");
+    setManualAddresses(Array.from({ length: 5 }, () => ({ raw: "", validated: null, lat: null, lng: null })));
+    setManualAutocompleteResults({});
+    setManualDuplicateKeeps({});
+    setRecentlyRemovedManual(null);
+    setCsvData(null);
+    setColumnMap({});
+    setDepotAddress("");
+    setDepotGeo(null);
+    setStops([]);
+    setOptimizedOrder(null);
+    setRouteUrls([]);
+    setEmailAddr("");
+    setError("");
+    setGeocodeProgress(0);
+    setGeocodeStatus("");
+    setTotalDistance(0);
+    setCopiedIdx(null);
+    setFailedEdits({});
+    setRerunning(false);
+    setPrevalidatedCoords(null);
+    clearSendReset();
+    setSendState("idle");
+    setSendFeedback(null);
+    if (fileRef.current) {
+      fileRef.current.value = "";
+    }
+  };
+
+  const isEmailValid = emailPattern.test(emailAddr.trim());
+  const isSendDisabled = !isEmailValid || routeUrls.length === 0 || successCount <= 0 || sendState === "sending" || sendState === "sent";
+  const sendButtonLabel =
+    sendState === "sending"
+      ? "Sending..."
+      : sendState === "sent"
+        ? "Sent ✓"
+        : sendState === "error"
+          ? "Try Again"
+          : "✉ Send Links";
+  const stepLabels: Array<[Step, string]> = (inputMode === "manual" || inputMode === "scan") && step !== "mapping"
+    ? [
+        ["upload", "Add Addresses"],
+        ["review", "Set Depot"],
+        ["optimizing", "Optimizing"],
+        ["result", "Route Ready"]
+      ]
+    : [
+        ["upload", "Upload CSV"],
+        ["mapping", "Map Columns"],
+        ["review", "Set Depot"],
+        ["optimizing", "Optimizing"],
+        ["result", "Route Ready"]
+      ];
+
+  return (
+    <main style={styles.page}>
+      <div style={styles.shell}>
+        <div style={styles.header}>
+          <div style={styles.headerIcon}>⟁</div>
+          <div style={styles.headerText}>
+            <p style={styles.subtitle}>Private Routing Tool</p>
+            <h1 style={styles.title}>Erik&apos;s Personal Router</h1>
+            <p style={{ margin: 0, color: "var(--muted)" }}>
+              CSV upload, stop mapping, route optimization, and Google Maps handoff in one self-contained workflow.
+            </p>
+          </div>
+          {step !== "upload" ? (
+            <button
+              type="button"
+              style={{ ...styles.button, ...styles.buttonSecondary, marginLeft: "auto" }}
+              onClick={reset}
+            >
+              ↺ Start Over
+            </button>
+          ) : null}
+        </div>
+
+        <div style={styles.body}>
+          <section style={styles.card}>
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fit, minmax(110px, 1fr))",
+                gap: 6
+              }}
+            >
+              {stepLabels.map(([value, label], index) => {
+                const stepIndex = stepLabels.findIndex(([candidate]) => candidate === step);
+                const active = value === step;
+                const done = stepIndex > index;
+
+                return (
+                  <div
+                    key={value}
+                    style={{
+                      padding: "10px 8px",
+                      borderRadius: 14,
+                      textAlign: "center",
+                      fontSize: 10,
+                      fontWeight: 700,
+                      letterSpacing: ".1em",
+                      textTransform: "uppercase",
+                      color: active ? "#08101f" : done ? "#10b981" : "var(--muted)",
+                      background: active ? "var(--gold)" : "rgba(18, 28, 51, 0.95)",
+                      border: `1px solid ${done ? "rgba(16,185,129,0.3)" : "rgba(212,168,83,0.12)"}`
+                    }}
+                  >
+                    {label}
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+
+          {error ? <div style={styles.error}>⚠ {error}</div> : null}
+
+          {step === "upload" ? (
+            <section style={styles.card}>
+              <div style={styles.sectionLabel}>Step 1 — Add Delivery Addresses</div>
+
+              {/* Mode toggle */}
+              <div
+                style={{
+                  display: "inline-flex",
+                  borderRadius: 14,
+                  background: "rgba(6, 10, 20, 0.95)",
+                  border: "1px solid rgba(212, 168, 83, 0.16)",
+                  padding: 3,
+                  marginBottom: 20,
+                  gap: 2
+                }}
+              >
+                {(["csv", "manual", "scan"] as const).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    onClick={() => setInputMode(mode)}
+                    style={{
+                      padding: "8px 18px",
+                      borderRadius: 11,
+                      border: "none",
+                      fontSize: 12,
+                      fontWeight: 600,
+                      cursor: "pointer",
+                      background: inputMode === mode ? "var(--gold)" : "transparent",
+                      color: inputMode === mode ? "#08101f" : "var(--muted)",
+                      transition: "all 0.2s"
+                    }}
+                  >
+                    {mode === "csv" ? "📄 Upload CSV" : mode === "manual" ? "✏ Enter Manually" : "📷 Scan Labels"}
+                  </button>
+                ))}
+              </div>
+
+              {inputMode === "csv" ? (
+                <>
+                  <div
+                    style={styles.uploadZone}
+                    onClick={() => fileRef.current?.click()}
+                    onDragOver={(event) => {
+                      event.preventDefault();
+                    }}
+                    onDrop={(event) => {
+                      event.preventDefault();
+                      const file = event.dataTransfer.files?.[0];
+                      if (file) {
+                        handleFile({ target: { files: [file] } });
+                      }
+                    }}
+                  >
+                    <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="var(--muted)" strokeWidth="1.5" style={{ marginBottom: 12 }}>
+                      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                      <polyline points="14 2 14 8 20 8" />
+                      <line x1="12" y1="18" x2="12" y2="12" />
+                      <polyline points="9 15 12 12 15 15" />
+                    </svg>
+                    <div style={{ fontSize: 15, color: "var(--paper)", marginBottom: 8 }}>
+                      Drop CSV here or <span style={{ color: "var(--gold)", textDecoration: "underline" }}>browse</span>
+                    </div>
+                    <div style={{ fontSize: 12, color: "var(--muted)" }}>
+                      Accepts CSV, TSV, or text exports with up to 60 delivery addresses.
+                    </div>
+                    <input
+                      ref={fileRef}
+                      type="file"
+                      accept=".csv,.tsv,.txt"
+                      onChange={(event) => handleFile(event as unknown as { target: { files?: FileList | null } })}
+                      style={{ display: "none" }}
+                    />
+                  </div>
+                  <div style={styles.note}>
+                    <strong style={{ color: "var(--paper)" }}>Expected formats:</strong> Street, city, state, and zip in separate columns, or one combined address column.
+                    Header detection is automatic, and you can override the mapping before geocoding.
+                  </div>
+                </>
+              ) : inputMode === "scan" ? (
+                <>
+                  <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 14, lineHeight: 1.6 }}>
+                    Point your camera at each shipping label and tap <strong style={{ color: "var(--gold)" }}>Scan Label</strong>.
+                    Addresses are extracted automatically and added to the fields below.
+                    Switch to <strong style={{ color: "var(--gold)" }}>Enter Manually</strong> to review and correct before continuing.
+                  </div>
+
+                  <ScannerCapture
+                    onAddressExtracted={(address) => {
+                      setManualAddresses((prev) => {
+                        const emptyIdx = prev.findIndex((a) => a.raw.trim() === "");
+                        if (emptyIdx >= 0) {
+                          const next = [...prev];
+                          next[emptyIdx] = { raw: address, validated: null, lat: null, lng: null };
+                          return next;
+                        }
+                        if (prev.length >= 60) {
+                          return prev;
+                        }
+                        return [...prev, { raw: address, validated: null, lat: null, lng: null }];
+                      });
+                      setManualAutocompleteResults({});
+                    }}
+                  />
+
+                  {manualAddresses.some((a) => a.raw.trim().length > 0) && (
+                    <div
+                      style={{
+                        marginTop: 16,
+                        padding: "12px 16px",
+                        borderRadius: 14,
+                        background: "rgba(16, 185, 129, 0.08)",
+                        border: "1px solid rgba(16, 185, 129, 0.2)",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 12,
+                        flexWrap: "wrap" as const,
+                      }}
+                    >
+                      <div style={{ fontSize: 12, color: "#86efac" }}>
+                        <strong>{manualAddresses.filter((a) => a.raw.trim().length > 0).length}</strong> address
+                        {manualAddresses.filter((a) => a.raw.trim().length > 0).length !== 1 ? "es" : ""} scanned
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleReviewAndValidate}
+                        style={{
+                          padding: "8px 18px",
+                          borderRadius: 11,
+                          border: "1px solid rgba(212, 168, 83, 0.3)",
+                          background: "rgba(212, 168, 83, 0.12)",
+                          color: "var(--gold)",
+                          fontSize: 12,
+                          fontWeight: 600,
+                          cursor: "pointer",
+                        }}
+                      >
+                        Review & Validate →
+                      </button>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <>
+                  {recentlyRemovedManual && (
+                    <div
+                      style={{
+                        marginBottom: 14,
+                        padding: "12px 16px",
+                        borderRadius: 14,
+                        border: "1px solid rgba(212, 168, 83, 0.24)",
+                        background: "rgba(20, 24, 34, 0.92)",
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 12,
+                        flexWrap: "wrap"
+                      }}
+                    >
+                      <div style={{ fontSize: 12, color: "var(--muted)" }}>
+                        {recentlyRemovedManual.reason === "auto-validated-duplicate" ? (
+                          <>
+                            Auto-removed <strong style={{ color: "var(--paper)" }}>{recentlyRemovedManual.rows.length}</strong>{" "}
+                            exact validated duplicate{recentlyRemovedManual.rows.length !== 1 ? "s" : ""} during review & validate.
+                            <span style={{ color: "var(--gold)" }}> Undo</span> if one of those stops should stay.
+                          </>
+                        ) : (
+                          <>
+                            Removed row <strong style={{ color: "var(--paper)" }}>{recentlyRemovedManual.rows[0]?.index + 1}</strong>.
+                            <span style={{ color: "var(--gold)" }}> Undo</span> if that duplicate should stay.
+                          </>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={undoRemoveManualAddress}
+                        style={{ ...styles.button, ...styles.buttonSecondary, fontSize: 11, padding: "6px 14px" }}
+                      >
+                        Undo remove
+                      </button>
+                    </div>
+                  )}
+                  {!MAPBOX_TOKEN && (
+                    <div style={{ ...styles.error, marginBottom: 14 }}>
+                      ⚠ Missing <code style={{ background: "rgba(212,168,83,0.15)", padding: "2px 6px", borderRadius: 4, fontSize: 12 }}>NEXT_PUBLIC_MAPBOX_ACCESS_TOKEN</code> environment variable. Add your Mapbox access token to <code style={{ background: "rgba(212,168,83,0.15)", padding: "2px 6px", borderRadius: 4, fontSize: 12 }}>.env.local</code> to enable address autocomplete.
+                    </div>
+                  )}
+                  <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 14, lineHeight: 1.6 }}>
+                    Type each address and select from suggestions to validate.
+                    Validated addresses show a <span style={{ color: "#10b981", fontWeight: 600 }}>green ✓</span>.
+                    Up to 60 addresses supported.
+                  </div>
+                  {manualDuplicateSummary.alerts.length > 0 && (
+                    <div style={{ ...styles.warning, marginBottom: 14 }}>
+                      <div style={{ color: "var(--gold)", fontWeight: 700, marginBottom: 6 }}>
+                        ⚠ Duplicate review required
+                      </div>
+                      <div style={{ color: "var(--muted)", fontSize: 12, lineHeight: 1.6 }}>
+                        {exactValidatedDuplicateCount > 0 ? (
+                          <span>
+                            <strong style={{ color: "#fca5a5" }}>{exactValidatedDuplicateCount}</strong> exact validated duplicate
+                            {exactValidatedDuplicateCount !== 1 ? " groups" : " group"} detected and they will collapse to one stop each when you run review & validate.
+                          </span>
+                        ) : null}
+                        {exactValidatedDuplicateCount > 0 && hintedDuplicateCount > 0 ? " " : null}
+                        {hintedDuplicateCount > 0 ? (
+                          <span>
+                            <strong style={{ color: "#fcd34d" }}>{hintedDuplicateCount}</strong> raw-text duplicate hint
+                            {hintedDuplicateCount !== 1 ? " groups" : " group"} also need review because OCR may have dropped unit details.
+                          </span>
+                        ) : null}
+                      </div>
+                      <div style={{ color: "var(--muted)", fontSize: 11, marginTop: 8 }}>
+                        Exact validated matches can be auto-collapsed with undo during review & validate. Ambiguous raw matches still need an explicit <strong style={{ color: "var(--paper)" }}>Keep intentionally</strong> or remove decision.
+                      </div>
+                    </div>
+                  )}
+                  <div style={{ display: "grid", gap: 8, maxHeight: 480, overflowY: "auto", paddingRight: 4 }}>
+                    {manualAddresses.map((entry, i) => (
+                      <AddressInput
+                        key={`manual-${i}`}
+                        index={i}
+                        entry={entry}
+                        onChange={updateManualAddress}
+                        onRemove={removeManualAddress}
+                        onKeepDuplicate={markManualDuplicateKept}
+                        canRemove={manualAddresses.length > 1}
+                        proximity={userLocation}
+                        storedSuggestions={manualAutocompleteResults[i] ?? []}
+                        onSuggestionsChange={updateManualSuggestions}
+                        duplicateInfo={manualDuplicateSummary.byIndex.get(i)}
+                        duplicateKept={manualDuplicateKeeps[i] === manualDuplicateSummary.byIndex.get(i)?.key}
+                      />
+                    ))}
+                  </div>
+
+                  {/* Add rows / status bar */}
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      marginTop: 14,
+                      gap: 12,
+                      flexWrap: "wrap"
+                    }}
+                  >
+                    <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                      {manualAddresses.length < 60 && (
+                        <>
+                          <button
+                            type="button"
+                            style={{ ...styles.button, ...styles.buttonSecondary, fontSize: 11, padding: "6px 14px" }}
+                            onClick={() => addManualRows(1)}
+                          >
+                            + Add Row
+                          </button>
+                          <button
+                            type="button"
+                            style={{ ...styles.button, ...styles.buttonSecondary, fontSize: 11, padding: "6px 14px" }}
+                            onClick={() => addManualRows(5)}
+                          >
+                            + Add 5
+                          </button>
+                          <button
+                            type="button"
+                            style={{ ...styles.button, ...styles.buttonSecondary, fontSize: 11, padding: "6px 14px" }}
+                            onClick={() => addManualRows(10)}
+                          >
+                            + Add 10
+                          </button>
+                        </>
+                      )}
+                      <span style={{ fontSize: 11, color: "var(--muted)" }}>
+                        {manualAddresses.length}/60 rows
+                      </span>
+                    </div>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 10,
+                        flexWrap: "wrap",
+                        justifyContent: "flex-end"
+                      }}
+                    >
+                      <div style={{ fontSize: 12 }}>
+                        <span style={{ color: "#10b981", fontWeight: 600 }}>{validManualCount}</span>
+                        <span style={{ color: "var(--muted)" }}> validated</span>
+                        {filledManualCount > validManualCount && (
+                          <>
+                            <span style={{ color: "var(--muted)" }}> · </span>
+                            <span style={{ color: "var(--gold)" }}>{filledManualCount - validManualCount}</span>
+                            <span style={{ color: "var(--muted)" }}> unvalidated</span>
+                          </>
+                        )}
+                        {manualDuplicateSummary.alerts.length > 0 && (
+                          <>
+                            <span style={{ color: "var(--muted)" }}> · </span>
+                            <span style={{ color: blockingManualDuplicateCount > 0 ? "#fca5a5" : "#86efac", fontWeight: 600 }}>
+                              {blockingManualDuplicateCount > 0 ? blockingManualDuplicateCount : manualDuplicateSummary.byIndex.size}
+                            </span>
+                            <span style={{ color: "var(--muted)" }}>
+                              {" "}
+                              duplicate row{(blockingManualDuplicateCount > 0 ? blockingManualDuplicateCount : manualDuplicateSummary.byIndex.size) !== 1 ? "s" : ""}
+                              {blockingManualDuplicateCount > 0 ? " need action" : " resolved"}
+                            </span>
+                          </>
+                        )}
+                      </div>
+                      {manualValidationState.attempted && (
+                        <div
+                          style={{
+                            fontSize: 11,
+                            color: manualValidationState.running ? "var(--gold)" : "var(--muted)",
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 6
+                          }}
+                        >
+                          <span
+                            style={{
+                              ...styles.statusDot(manualValidationState.running ? "var(--gold)" : "#10b981"),
+                              boxShadow: manualValidationState.running ? "0 0 0 4px rgba(212, 168, 83, 0.12)" : "none"
+                            }}
+                          />
+                          {manualValidationState.running
+                            ? `Validating ${Math.min(manualValidationState.completed + 1, manualValidationState.total)} of ${manualValidationState.total}`
+                            : manualValidationState.total > 0
+                              ? `Validation pass complete · ${unresolvedManualCount} unresolved`
+                              : "No unresolved rows to validate"}
+                        </div>
+                      )}
+                      {!manualValidationState.running && manualValidationState.attempted && unresolvedManualCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={retryUnresolvedManualAddresses}
+                          style={{ ...styles.button, ...styles.buttonSecondary, fontSize: 11, padding: "6px 14px" }}
+                        >
+                          Retry unresolved
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {filledManualCount > validManualCount && (
+                    <div style={{ ...styles.warning, marginTop: 12, marginBottom: 0 }}>
+                      <span style={{ color: "var(--gold)", fontWeight: 600 }}>Tip:</span>{" "}
+                      <span style={{ color: "var(--muted)" }}>
+                        Select an address from the dropdown suggestions to validate it. Unvalidated addresses will be skipped.
+                      </span>
+                    </div>
+                  )}
+                  {blockingManualDuplicateCount > 0 && (
+                    <div style={{ ...styles.error, marginTop: 12 }}>
+                      Resolve duplicate rows before continuing. Each flagged row needs an explicit keep or remove decision so apartment/unit details are not lost silently.
+                    </div>
+                  )}
+
+                  <div style={{ marginTop: 16, display: "flex", justifyContent: "flex-end" }}>
+                    <button
+                      type="button"
+                      style={{
+                        ...styles.button,
+                        ...styles.buttonPrimary,
+                        ...(validManualCount < 1 || blockingManualDuplicateCount > 0 ? styles.buttonDisabled : {})
+                      }}
+                      disabled={validManualCount < 1 || blockingManualDuplicateCount > 0}
+                      onClick={proceedFromManual}
+                    >
+                      {blockingManualDuplicateCount > 0
+                        ? `Resolve ${blockingManualDuplicateCount} duplicate row${blockingManualDuplicateCount !== 1 ? "s" : ""} first`
+                        : `Continue with ${validManualCount} address${validManualCount !== 1 ? "es" : ""} →`}
+                    </button>
+                  </div>
+                </>
+              )}
+            </section>
+          ) : null}
+
+          {step === "mapping" && csvData ? (
+            <section style={styles.card}>
+              <div style={styles.sectionLabel}>Step 2 — Verify Column Mapping</div>
+              <p style={{ marginTop: 0, color: "var(--muted)" }}>
+                Found <strong style={{ color: "var(--gold)" }}>{csvData.rows.length}</strong> rows across <strong style={{ color: "var(--gold)" }}>{csvData.headers.length}</strong>{" "}
+                columns. Confirm how address data should be assembled.
+              </p>
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
+                  gap: 12,
+                  marginBottom: 16
+                }}
+              >
+                {[
+                  ["Street / Address", "streetIdx"],
+                  ["City", "cityIdx"],
+                  ["State", "stateIdx"],
+                  ["Zip Code", "zipIdx"]
+                ].map(([label, field]) => (
+                  <div key={field}>
+                    <label style={styles.label}>{label}</label>
+                    <select
+                      style={styles.inputSmall}
+                      value={columnMap[field as keyof ColumnMap] ?? -1}
+                      onChange={(event) => updateMapping(field as keyof ColumnMap, event.target.value)}
+                    >
+                      <option value={-1}>— not mapped —</option>
+                      {csvData.headers.map((header, index) => (
+                        <option key={`${field}-${header}-${index}`} value={index}>
+                          {header}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                ))}
+              </div>
+              <div style={{ marginBottom: 16 }}>
+                <label style={styles.label}>Single combined address column</label>
+                <select
+                  style={styles.inputSmall}
+                  value={columnMap.fullIdx ?? -1}
+                  onChange={(event) => updateMapping("fullIdx", event.target.value)}
+                >
+                  <option value={-1}>— not used —</option>
+                  {csvData.headers.map((header, index) => (
+                    <option key={`full-${header}-${index}`} value={index}>
+                      {header}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div style={{ ...styles.sectionLabel, color: "var(--muted)" }}>Preview — first 5 rows</div>
+              <div style={styles.tableWrap}>
+                <table style={styles.table}>
+                  <thead>
+                    <tr>
+                      <th style={styles.th}>#</th>
+                      {csvData.headers.map((header) => (
+                        <th key={header} style={styles.th}>
+                          {header}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {csvData.rows.slice(0, 5).map((row, rowIndex) => (
+                      <tr key={`row-${rowIndex}`}>
+                        <td style={styles.td}>{rowIndex + 1}</td>
+                        {row.map((cell, cellIndex) => (
+                          <td key={`cell-${rowIndex}-${cellIndex}`} style={styles.td}>
+                            {cell}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <div style={{ marginTop: 16, display: "flex", justifyContent: "flex-end" }}>
+                <button type="button" style={{ ...styles.button, ...styles.buttonPrimary }} onClick={() => setStep("review")}>
+                  Continue →
+                </button>
+              </div>
+            </section>
+          ) : null}
+
+          {step === "review" ? (
+            <section style={styles.card}>
+              <div style={styles.sectionLabel}>{prevalidatedCoords ? "Step 2" : "Step 3"} — Set Depot Address</div>
+              <label style={styles.label}>Post Office / Starting point</label>
+              <DepotAutocomplete
+                value={depotAddress}
+                proximity={userLocation}
+                onChange={(addr, geo) => {
+                  setDepotAddress(addr);
+                  setDepotGeo(geo);
+                  // Persist validated depot for next session
+                  if (geo) {
+                    try {
+                      localStorage.setItem("erikrouter_depot", JSON.stringify({ address: addr, lat: geo.lat, lng: geo.lng }));
+                    } catch { /* ignore */ }
+                  }
+                }}
+              />
+              {prevalidatedCoords ? (
+                <p style={{ color: "var(--muted)", margin: "16px 0" }}>
+                  Ready to optimize <strong style={{ color: "var(--gold)" }}>{prevalidatedCoords.length}</strong> pre-validated delivery stops.
+                  {depotGeo
+                    ? <span style={{ color: "#10b981" }}> Depot validated — optimization will be instant.</span>
+                    : " Select a depot from the suggestions to validate it, or type a full address to geocode automatically."
+                  }
+                </p>
+              ) : (
+                <p style={{ color: "var(--muted)", margin: "16px 0" }}>
+                  Ready to optimize <strong style={{ color: "var(--gold)" }}>{buildAddresses().length}</strong> delivery stops.
+                  {depotGeo
+                    ? " Depot validated."
+                    : ""
+                  } Geocoding typically takes a few seconds.
+                </p>
+              )}
+
+              {duplicates().length > 0 ? (
+                <div style={styles.warning}>
+                  <div style={{ color: "var(--gold)", fontWeight: 700, marginBottom: 6 }}>
+                    ⚠ {duplicates().length} duplicate address{duplicates().length > 1 ? "es" : ""} detected
+                  </div>
+                  {duplicates().map((d, i) => (
+                    <div key={`dup-${i}`} style={{ color: "#fcd34d", padding: "2px 0", fontSize: 11 }}>• {d}</div>
+                  ))}
+                  <div style={{ color: "var(--muted)", fontSize: 11, marginTop: 6 }}>
+                    Duplicates will waste geocoding time and create redundant stops. Consider removing them from the CSV.
+                  </div>
+                </div>
+              ) : null}
+
+              <RouteMap stops={[]} optimizedOrder={null} depot={0} />
+              <div style={{ marginTop: 16, display: "flex", justifyContent: "flex-end", gap: 12, flexWrap: "wrap" }}>
+                <button type="button" style={{ ...styles.button, ...styles.buttonSecondary }} onClick={() => setStep(prevalidatedCoords ? "upload" : "mapping")}>
+                  ← Back
+                </button>
+                <button
+                  type="button"
+                  style={{
+                    ...styles.button,
+                    ...styles.buttonPrimary,
+                    ...(depotAddress.trim().length < 5 ? styles.buttonDisabled : {})
+                  }}
+                  onClick={runOptimize}
+                  disabled={depotAddress.trim().length < 5}
+                >
+                  ⟁ Optimize Route
+                </button>
+              </div>
+            </section>
+          ) : null}
+
+          {step === "optimizing" ? (
+            <section style={styles.card}>
+              <div style={styles.sectionLabel}>Processing</div>
+              <div style={{ textAlign: "center", padding: 24 }}>
+                <div style={{ fontSize: 36, marginBottom: 12 }}>⟁</div>
+                <div style={{ fontSize: 15, color: "var(--paper)" }}>{geocodeStatus}</div>
+                <div style={styles.progress}>
+                  <div style={styles.progressBar(geocodeProgress)} />
+                </div>
+                <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 10 }}>
+                  {prevalidatedCoords ? "All addresses pre-validated — optimizing route." : "Geocoding addresses via Mapbox..."}
+                </div>
+              </div>
+            </section>
+          ) : null}
+
+          {step === "result" ? (
+            <>
+              <section
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
+                  gap: 12
+                }}
+              >
+                {[
+                  ["Stops", successCount, "var(--gold)"],
+                  ["Failed", failedCount, failedCount > 0 ? "#ef4444" : "#10b981"],
+                  ["Route Parts", routeUrls.length, "#a78bfa"]
+                ].map(([label, value, color]) => (
+                  <article key={String(label)} style={{ ...styles.card, textAlign: "center" }}>
+                    <div style={{ fontSize: 24, fontWeight: 700, color: String(color) }}>{value}</div>
+                    <div style={{ fontSize: 11, color: "var(--muted)", textTransform: "uppercase", letterSpacing: ".1em", marginTop: 4 }}>{label}</div>
+                  </article>
+                ))}
+              </section>
+
+              <section style={styles.card}>
+                <div style={styles.sectionLabel}>Optimized Route</div>
+                <RouteMap stops={geocodedStops} optimizedOrder={optimizedOrder} depot={0} />
+              </section>
+
+              <section style={styles.card}>
+                <div style={styles.sectionLabel}>Open in Google Maps</div>
+                <div style={{ display: "grid", gap: 10 }}>
+                  {routeUrls.map((url, index) => (
+                    <div key={`route-link-${index}`} style={{ display: "flex", gap: 8 }}>
+                      <a
+                        href={url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        style={{ ...styles.button, ...styles.buttonSuccess, flex: 1, padding: "14px 18px" }}
+                      >
+                        🗺{" "}
+                        {routeUrls.length > 1
+                          ? (() => {
+                              let start = 1;
+                              for (let li = 0; li < index; li += 1) start += 9;
+                              const isLast = index === routeUrls.length - 1;
+                              const end = isLast ? successCount : Math.min(start + 8, successCount);
+                              const suffix = isLast ? " → Depot" : "";
+                              return `Part ${index + 1}: Stops ${start}–${end}${suffix}`;
+                            })()
+                          : `Start Route (${successCount} stops)`}
+                      </a>
+                      <button
+                        type="button"
+                        style={{
+                          ...styles.button,
+                          ...styles.buttonSecondary,
+                          padding: "14px 16px",
+                          flexShrink: 0,
+                          background: copiedIdx === `route-${index}` ? "#10b981" : "rgba(18, 28, 51, 0.95)",
+                          color: copiedIdx === `route-${index}` ? "#fff" : "var(--paper)",
+                          transition: "all 0.2s"
+                        }}
+                        onClick={() => copyToClipboard(url, `route-${index}`)}
+                      >
+                        {copiedIdx === `route-${index}` ? "✓ Copied" : "📋 Copy"}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+                <div style={{ marginTop: 10, color: "var(--muted)", fontSize: 12 }}>
+                  Opens in Google Maps with the optimized stop order prefilled for driving directions.
+                  {routeUrls.length > 1 ? " Route is split into parts due to Google Maps' 10-stop limit per link." : ""}
+                </div>
+              </section>
+
+              <section style={styles.card}>
+                <div style={styles.sectionLabel}>OsmAnd — Full Route, No Splitting</div>
+                <div style={{ fontSize: 12, color: "var(--muted)", marginBottom: 12, lineHeight: 1.5 }}>
+                  All {successCount} stops in a single file with turn-by-turn navigation — no tapping through multiple links.
+                  Requires the free <strong style={{ color: "var(--gold)" }}>OsmAnd</strong> app.
+                </div>
+                <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    style={{ ...styles.button, ...styles.buttonPrimary, flex: 1, padding: "14px 20px" }}
+                    onClick={() => downloadGPX(geocodedStops, optimizedOrder!)}
+                  >
+                    ⟁ Download Route File
+                  </button>
+                  <a
+                    href="https://play.google.com/store/apps/details?id=net.osmand"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    style={{ ...styles.button, ...styles.buttonSecondary, padding: "14px 20px" }}
+                  >
+                    📲 Get OsmAnd (Free)
+                  </a>
+                </div>
+                <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 10, lineHeight: 1.5 }}>
+                  <strong style={{ color: "var(--paper)" }}>How to use:</strong> Download the route file → open it (tap the download or find it in Files) → OsmAnd will import it and show the full route → tap Navigate.
+                </div>
+              </section>
+
+              <section style={styles.card}>
+                <div style={styles.sectionLabel}>Email Route Links</div>
+                <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) auto", gap: 12, alignItems: "end" }}>
+                  <div>
+                    <label style={styles.label}>Email address</label>
+                    <input
+                      style={styles.input}
+                      placeholder="driver@email.com"
+                      value={emailAddr}
+                      onChange={(event) => {
+                        setEmailAddr(event.target.value);
+                        if (sendState === "error") {
+                          clearSendReset();
+                          setSendState("idle");
+                          setSendFeedback(null);
+                        }
+                      }}
+                      type="email"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    style={{
+                      ...styles.button,
+                      ...(sendState === "sent" ? styles.buttonSuccess : styles.buttonPrimary),
+                      ...(isSendDisabled ? styles.buttonDisabled : {})
+                    }}
+                    onClick={handleSendLinks}
+                    disabled={isSendDisabled}
+                  >
+                    {sendButtonLabel}
+                  </button>
+                </div>
+                {sendFeedback ? (
+                  <div
+                    style={{
+                      marginTop: 10,
+                      fontSize: 12,
+                      color: sendFeedback.type === "success" ? "#86efac" : "#fecaca"
+                    }}
+                    aria-live="polite"
+                  >
+                    {sendFeedback.message}
+                  </div>
+                ) : null}
+              </section>
+
+              <section style={styles.card}>
+                <div style={styles.sectionLabel}>Stop Order</div>
+                <div style={{ ...styles.tableWrap, maxHeight: 420, overflowY: "auto" }}>
+                  <table style={styles.table}>
+                    <thead>
+                      <tr>
+                        <th style={{ ...styles.th, position: "sticky" as const, top: 0, background: "rgba(10, 15, 30, 0.96)", zIndex: 1 }}>Order</th>
+                        <th style={{ ...styles.th, position: "sticky" as const, top: 0, background: "rgba(10, 15, 30, 0.96)", zIndex: 1 }}>Address</th>
+                        <th style={{ ...styles.th, position: "sticky" as const, top: 0, background: "rgba(10, 15, 30, 0.96)", zIndex: 1 }}>Status</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {optimizedOrder?.map((stopIndex, orderIndex) => {
+                        const stop = geocodedStops[stopIndex];
+                        return (
+                          <tr key={`order-${orderIndex}`}>
+                            <td style={styles.td}>
+                              <span style={styles.badge(stop.isDepot ? "#10b981" : "var(--gold)")}>{stop.isDepot ? "PO" : orderIndex}</span>
+                            </td>
+                            <td style={styles.td}>{stop.address}</td>
+                            <td style={styles.td}>
+                              <span style={styles.tag}>✓ geocoded</span>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                      {geocodedStops.length ? (
+                        <tr>
+                          <td style={styles.td}>
+                            <span style={styles.badge("#10b981")}>PO</span>
+                          </td>
+                          <td style={{ ...styles.td, color: "var(--muted)", fontStyle: "italic" }}>
+                            Return to {depotAddress}
+                          </td>
+                          <td style={styles.td}>
+                            <span style={styles.tag}>↩ return</span>
+                          </td>
+                        </tr>
+                      ) : null}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+
+              {failedCount ? (
+                <section style={styles.card}>
+                  <div style={{ ...styles.sectionLabel, color: "#f87171" }}>Failed to Geocode ({failedCount})</div>
+                  <div style={{ display: "grid", gap: 8 }}>
+                    {stops.map((stop, i) =>
+                      stop.status === "failed" ? (
+                        <div key={`failed-${i}`} style={{ padding: "8px 0", borderBottom: "1px solid rgba(212, 168, 83, 0.08)" }}>
+                          <div style={{ color: "#fecaca", fontSize: 11, marginBottom: 6 }}>
+                            Original: {stop.address}
+                          </div>
+                          <input
+                            style={{ ...styles.input, fontSize: 12, padding: "8px 12px", borderColor: "rgba(220, 38, 38, 0.38)" }}
+                            placeholder="Enter corrected address..."
+                            value={failedEdits[i] !== undefined ? failedEdits[i] : stop.address}
+                            onChange={(event) => setFailedEdits((prev) => ({ ...prev, [i]: event.target.value }))}
+                          />
+                        </div>
+                      ) : null
+                    )}
+                  </div>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 12, gap: 12, flexWrap: "wrap" }}>
+                    <div style={{ color: "var(--muted)", fontSize: 11 }}>
+                      Edit addresses above and re-geocode. Successfully resolved stops will be added to the route.
+                    </div>
+                    <button
+                      type="button"
+                      style={{
+                        ...styles.button,
+                        ...styles.buttonPrimary,
+                        fontSize: 12,
+                        padding: "8px 16px",
+                        flexShrink: 0,
+                        ...(rerunning ? styles.buttonDisabled : {})
+                      }}
+                      disabled={rerunning}
+                      onClick={rerunFailed}
+                    >
+                      {rerunning ? "⟁ Geocoding..." : "⟁ Re-geocode Failed"}
+                    </button>
+                  </div>
+                </section>
+              ) : null}
+            </>
+          ) : null}
+        </div>
+      </div>
+    </main>
+  );
+}
